@@ -19,7 +19,13 @@
 #include <string.h>
 #include "NDS.h"
 #include "GPU.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/video/compose.h"
+#endif
 
+#ifdef __SYMBIAN32__
+#include "../symbian/cpu/jit_pages.h"
+#endif
 #include "ARMJIT.h"
 
 #include "GPU_Soft.h"
@@ -77,12 +83,22 @@ GPU::GPU(melonDS::NDS& nds, std::unique_ptr<Renderer>&& renderer) noexcept :
     GPU2D_B(1, *this),
     GPU3D(*this)
 {
+#ifdef MELONDS_NDS_ONLY
+    // One entry for each kind of step, as savestates have them
+    NDS.RegisterEventFuncs(Event_LCD, this,
+    {
+        MakeEventThunk(GPU, LineEvent),
+        MakeEventThunk(GPU, LineEvent),
+        MakeEventThunk(GPU, LineEvent)
+    });
+#else
     NDS.RegisterEventFuncs(Event_LCD, this,
     {
         MakeEventThunk(GPU, StartHBlank),
         MakeEventThunk(GPU, StartScanline),
         MakeEventThunk(GPU, FinishFrame)
     });
+#endif
     NDS.RegisterEventFuncs(Event_DisplayFIFO, this, {MakeEventThunk(GPU, DisplayFIFO)});
 
     SetRenderer(std::move(renderer));
@@ -98,6 +114,9 @@ GPU::~GPU() noexcept
 
 void GPU::ResetVRAMCache() noexcept
 {
+#ifdef __SYMBIAN32__
+    PendingLayers = 15;
+#endif
     for (int i = 0; i < 9; i++)
         VRAMDirty[i] = NonStupidBitField<128*1024/VRAMDirtyGranularity>();
 
@@ -126,6 +145,9 @@ void GPU::ResetVRAMCache() noexcept
 
 void GPU::Reset() noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    StepTime = UINT64_MAX;
+#endif
     ScreensEnabled = false;
     ScreenSwap = false;
 
@@ -204,6 +226,10 @@ void GPU::Stop() noexcept
 
 void GPU::DoSavestate(Savestate* file) noexcept
 {
+#ifdef __SYMBIAN32__
+    Unsettled = SettleLines;
+    for (u32 bank = 0; bank < 4; bank++) belle::compose::ReleaseCapture(bank);
+#endif
     file->Section("GPUG");
 
     Rend->PreSavestate();
@@ -390,6 +416,12 @@ u32 GPU::Read32(u32 addr)
 
 void GPU::Write8(u32 addr, u8 val)
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    if ((addr & 0xFFE) != 4) Unsettled = SettleLines; // not DISPSTAT
+#endif
     switch (addr)
     {
         case 0x04000004:
@@ -450,6 +482,12 @@ void GPU::Write8(u32 addr, u8 val)
 
 void GPU::Write16(u32 addr, u16 val)
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    if ((addr & 0xFFE) != 4) Unsettled = SettleLines; // not DISPSTAT
+#endif
     switch (addr)
     {
         case 0x04000004:
@@ -488,6 +526,12 @@ void GPU::Write16(u32 addr, u16 val)
 
 void GPU::Write32(u32 addr, u32 val)
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    Unsettled = SettleLines;
+#endif
     switch (addr)
     {
         case 0x04000004:
@@ -585,12 +629,22 @@ u16* GPU::GetUniqueBankCBF(u32 mask, u32 offset)
 
 void GPU::MapVRAM_AB(u32 bank, u8 cnt) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    PendingLayers = 15;
+#endif
     cnt &= 0x9B;
 
     u8 oldcnt = VRAMCNT[bank];
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+#ifdef __SYMBIAN32__
+    // The mixer reads a captured bank as BG or OBJ tiles
+    if (!belle::compose::Held(bank) || (cnt & 0x83) == 0x83) belle::compose::ReleaseCapture(bank);
+#endif
 
     u8 oldofs = (oldcnt >> 3) & 0x3;
     u8 ofs = (cnt >> 3) & 0x3;
@@ -649,12 +703,21 @@ void GPU::MapVRAM_AB(u32 bank, u8 cnt) noexcept
 
 void GPU::MapVRAM_CD(u32 bank, u8 cnt) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    PendingLayers = 15;
+#endif
     cnt &= 0x9F;
 
     u8 oldcnt = VRAMCNT[bank];
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+#ifdef __SYMBIAN32__
+    if (!belle::compose::Held(bank) || (cnt & 0x87) == 0x83 || (cnt & 0x87) == 0x82) belle::compose::ReleaseCapture(bank);
+#endif
 
     VRAMSTAT &= ~(1 << (bank-2));
 
@@ -744,6 +807,12 @@ void GPU::MapVRAM_CD(u32 bank, u8 cnt) noexcept
 
 void GPU::MapVRAM_E(u32 bank, u8 cnt) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    PendingLayers = 15;
+#endif
     cnt &= 0x87;
 
     u8 oldcnt = VRAMCNT[bank];
@@ -812,6 +881,12 @@ void GPU::MapVRAM_E(u32 bank, u8 cnt) noexcept
 
 void GPU::MapVRAM_FG(u32 bank, u8 cnt) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    PendingLayers = 15;
+#endif
     cnt &= 0x9F;
 
     u8 oldcnt = VRAMCNT[bank];
@@ -920,6 +995,12 @@ void GPU::MapVRAM_FG(u32 bank, u8 cnt) noexcept
 
 void GPU::MapVRAM_H(u32 bank, u8 cnt) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    PendingLayers = 15;
+#endif
     cnt &= 0x83;
 
     u8 oldcnt = VRAMCNT[bank];
@@ -978,6 +1059,12 @@ void GPU::MapVRAM_H(u32 bank, u8 cnt) noexcept
 
 void GPU::MapVRAM_I(u32 bank, u8 cnt) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    PendingLayers = 15;
+#endif
     cnt &= 0x83;
 
     u8 oldcnt = VRAMCNT[bank];
@@ -1045,6 +1132,50 @@ void GPU::MapVRAM_I(u32 bank, u8 cnt) noexcept
 }
 
 
+#ifdef MELONDS_NDS_ONLY
+void GPU::WriteVRAMBlock(u32 addr, const void* src, u32 bytes) noexcept
+{
+    Sync();
+    static constexpr u32 last[9] = {0x1FFFF, 0x1FFFF, 0x1FFFF, 0x1FFFF, 0xFFFF, 0x3FFF, 0x3FFF, 0x7FFF, 0x3FFF};
+    u32 mask;
+    [[maybe_unused]] u32 layer;
+    switch (addr & 0x00E00000)
+    {
+    case 0x00000000: SyncVRAM_ABG(addr, true); mask = VRAMMap_ABG[(addr >> 14) & 0x1F]; layer = 1; break;
+    case 0x00200000: SyncVRAM_BBG(addr, true); mask = VRAMMap_BBG[(addr >> 14) & 0x7]; layer = 2; break;
+    case 0x00400000: SyncVRAM_AOBJ(addr, true); mask = VRAMMap_AOBJ[(addr >> 14) & 0xF]; layer = 4; break;
+    case 0x00600000: SyncVRAM_BOBJ(addr, true); mask = VRAMMap_BOBJ[(addr >> 14) & 0x7]; layer = 8; break;
+    default:
+        {
+            SyncVRAM_LCDC(addr, true);
+            layer = 15;
+            const u32 page = (addr >> 14) & 0x3F; // the area repeats every 1 MiB
+            u32 bank;
+            if (page < 0x20) bank = page >> 3;
+            else if (page < 0x24) bank = 4;
+            else if (page == 0x24) bank = 5;
+            else if (page == 0x25) bank = 6;
+            else if (page < 0x28) bank = 7;
+            else if (page == 0x28) bank = 8;
+            else return;
+            mask = VRAMMap_LCDC & (1 << bank);
+        }
+        break;
+    }
+#ifdef __SYMBIAN32__
+    PendingLayers |= layer;
+#endif
+    for (; mask; mask &= mask - 1)
+    {
+        const u32 bank = __builtin_ctz(mask);
+        const u32 offset = addr & last[bank];
+        memcpy(&VRAM[bank][offset], src, bytes);
+        const u32 first = offset / VRAMDirtyGranularity;
+        VRAMDirty[bank].SetRange(first, (offset + bytes - 1) / VRAMDirtyGranularity - first + 1);
+    }
+}
+#endif
+
 void GPU::SetPowerCnt(u32 val) noexcept
 {
     // POWCNT1 effects:
@@ -1055,6 +1186,12 @@ void GPU::SetPowerCnt(u32 val) noexcept
     // * bit9: disables engine B palette, OAM and rendering (screen turns white)
     // * bit15: screen swap
 
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
+#ifdef __SYMBIAN32__
+    Unsettled = SettleLines;
+#endif
     GPU2D_A.SetEnabled(val & (1<<1));
     GPU2D_B.SetEnabled(val & (1<<9));
     GPU3D.SetEnabled(val & (1<<3), val & (1<<2));
@@ -1135,8 +1272,149 @@ void GPU::StartFrame() noexcept
     RunFIFO = UsesDisplayFIFO() || NDS.DMAsInMode(0, 0x04);
 
     TotalScanlines = 0;
+#ifdef MELONDS_NDS_ONLY
+    StepTime = NDS.SchedList[Event_LCD].Timestamp;
     StartScanline(0);
+    Replan();
+#else
+    StartScanline(0);
+#endif
 }
+
+void GPU::SetHBlankIRQ() noexcept
+{
+    if (!(DispStat[0] & (1<<4))) return;
+#ifdef MELONDS_NDS_ONLY
+    if (HBlankMuted)
+    {
+        MutedCycles += HBlankMuted;
+        return;
+    }
+#endif
+    NDS.SetIRQ(0, IRQ_HBlank);
+}
+
+void GPU::NextStep(u32 delay, u32 kind, u32 line) noexcept
+{
+#ifdef MELONDS_NDS_ONLY
+    StepTime += delay;
+    StepKind = kind;
+    StepLine = line;
+#else
+    NDS.ScheduleEvent(Event_LCD, true, delay, kind, line);
+#endif
+}
+
+#ifdef MELONDS_NDS_ONLY
+void GPU::RunSteps(u64 until) noexcept
+{
+    // Drawing a line may read back a picture into the VRAM.
+    if (Stepping) return;
+    Stepping = true;
+    while (StepTime <= until)
+    {
+        switch (StepKind)
+        {
+        case LCD_StartHBlank: StartHBlank(StepLine); break;
+        case LCD_StartScanline: StartScanline(StepLine); break;
+        default:
+            StepTime = UINT64_MAX;
+            FinishFrame(StepLine);
+            break;
+        }
+    }
+    Stepping = false;
+}
+
+void GPU::Sync() noexcept
+{
+    const u64 now = NDS.CurCPU ? NDS.ARM7Timestamp : NDS.ARM9Timestamp >> NDS.ARM9ClockShift;
+    // Steps the scheduler knows about are left to it.
+    if (__builtin_expect(now >= StepTime, 0) && StepTime < NDS.SchedList[Event_LCD].Timestamp)
+        RunSteps(std::min(now, NDS.SchedList[Event_LCD].Timestamp - 1));
+}
+
+void GPU::Watch() noexcept
+{
+    Sync();
+    if (StepTime < NDS.SchedList[Event_LCD].Timestamp) NDS.AdvanceEvent(Event_LCD, StepTime);
+}
+
+void GPU::Replan() noexcept
+{
+    if (Stepping || StepTime == UINT64_MAX) return;
+    const u64 next = NextNotable();
+    if (!NDS.EventPending(Event_LCD))
+        NDS.ScheduleEvent(Event_LCD, true, s32(next - NDS.SchedList[Event_LCD].Timestamp), StepKind, StepLine);
+    else if (next < NDS.SchedList[Event_LCD].Timestamp)
+        NDS.AdvanceEvent(Event_LCD, next);
+}
+
+void GPU::LineEvent(u32) noexcept
+{
+    RunSteps(NDS.SchedList[Event_LCD].Timestamp);
+    Replan();
+}
+
+void GPU::ExposeStep() noexcept
+{
+    if (StepTime == UINT64_MAX || !NDS.EventPending(Event_LCD)) return;
+    SchedEvent& event = NDS.SchedList[Event_LCD];
+    if (StepTime < event.Timestamp) NDS.AdvanceEvent(Event_LCD, StepTime);
+    event.FuncID = StepKind;
+    event.Param = StepLine;
+}
+
+void GPU::RestoreStep() noexcept
+{
+    const SchedEvent& event = NDS.SchedList[Event_LCD];
+    StepTime = NDS.EventPending(Event_LCD) ? event.Timestamp : UINT64_MAX;
+    StepKind = event.FuncID;
+    StepLine = event.Param;
+}
+
+// Time of the next step that has to happen on time
+u64 GPU::NextNotable() noexcept
+{
+    HBlankMuted = 0;
+    if (StepKind == LCD_FinishFrame) return StepTime;
+    const u32 line = VCount;
+    // Someone plays with the line counter, or the drawing itself needs care
+    if (VCountOverride || CaptureEnable || RunFIFO || line > 262 ||
+        StepLine != (StepKind == LCD_StartHBlank ? line : line + 1))
+        return StepTime;
+    // Games leave the HBlank interrupt on in DISPSTAT but off in IE.
+    bool irq = (DispStat[1] & (1<<4)) && (NDS.IE[1] & (1<<IRQ_HBlank));
+    if ((DispStat[0] & (1<<4)) && (NDS.IE[0] & (1<<IRQ_HBlank)))
+    {
+#ifdef __SYMBIAN32__
+        HBlankMuted = belle::rec::Unmoved(NDS.ARM9, IRQ_HBlank);
+#endif
+        irq |= !HBlankMuted;
+    }
+    if (irq && StepKind == LCD_StartHBlank) return StepTime;
+    // Start of the next line
+    const u32 first = line + 1;
+    const u64 start = StepKind == LCD_StartHBlank ? StepTime + (LINE_CYCLES - HBLANK_CYCLES) : StepTime;
+    const auto at = [&](u32 l) { return start + u64(l - first) * LINE_CYCLES; };
+    u64 next = at(263); // the end of the frame
+    if (irq) next = std::min(next, at(first) + HBLANK_CYCLES);
+    else if (HBlankMuted && first + MutedLines < 263) next = std::min(next, at(first + MutedLines));
+    if (first <= 192) next = std::min(next, at(192));
+    if (first <= 215) next = std::min(next, at(215) + HBLANK_CYCLES);
+    else if (line == 215 && StepKind == LCD_StartHBlank) return StepTime;
+    for (u32 cpu = 0; cpu < 2; cpu++)
+        if ((DispStat[cpu] & (1<<5)) && VMatch[cpu] >= first && VMatch[cpu] < 263)
+            next = std::min(next, at(VMatch[cpu]));
+    if (NDS.DMAsInMode(0, 0x02))
+    {
+        if (line < 192 && StepKind == LCD_StartHBlank) return StepTime;
+        if (first < 192) next = std::min(next, at(first) + HBLANK_CYCLES);
+    }
+    if (NDS.DMAsInMode(0, 0x03) && first <= 194) next = std::min(next, at(std::max(first, 2u)));
+    return next;
+}
+#endif
 
 void GPU::StartHBlank(u32 line) noexcept
 {
@@ -1144,6 +1422,23 @@ void GPU::StartHBlank(u32 line) noexcept
     DispStat[1] |= (1<<1);
 
     bool resetregs = (VCount == 262);
+
+#ifdef __SYMBIAN32__
+    if (!Unsettled && !resetregs && (VCount == line ? (VCount >= 192 && VCount != 215) || Rend->SkipLine(line) : false))
+    {
+        GPU2D_A.StepReference();
+        GPU2D_B.StepReference();
+        if (VCount < 192) NDS.CheckDMAs(0, 0x02);
+        SetHBlankIRQ();
+        if (DispStat[1] & (1<<4)) NDS.SetIRQ(1, IRQ_HBlank);
+        NextStep(LINE_CYCLES - HBLANK_CYCLES, LCD_StartScanline, line+1);
+        return;
+    }
+    // Mosaic counters run on every line
+    if (Unsettled && !((GPU2D_A.BGMosaicSize[1] | GPU2D_B.BGMosaicSize[1] |
+                        GPU2D_A.OBJMosaicSize[1] | GPU2D_B.OBJMosaicSize[1])))
+        Unsettled--;
+#endif
 
     // note: this should be done around 48 cycles after the scanline start
     GPU2D_A.UpdateRegistersPreDraw(resetregs);
@@ -1173,13 +1468,13 @@ void GPU::StartHBlank(u32 line) noexcept
     GPU2D_A.UpdateRegistersPostDraw(resetregs);
     GPU2D_B.UpdateRegistersPostDraw(resetregs);
 
-    if (DispStat[0] & (1<<4)) NDS.SetIRQ(0, IRQ_HBlank);
+    SetHBlankIRQ();
     if (DispStat[1] & (1<<4)) NDS.SetIRQ(1, IRQ_HBlank);
 
     if ((VCount == 262) || (VCount == 511))
-        NDS.ScheduleEvent(Event_LCD, true, (LINE_CYCLES - HBLANK_CYCLES), LCD_FinishFrame, line+1);
+        NextStep(LINE_CYCLES - HBLANK_CYCLES, LCD_FinishFrame, line+1);
     else
-        NDS.ScheduleEvent(Event_LCD, true, (LINE_CYCLES - HBLANK_CYCLES), LCD_StartScanline, line+1);
+        NextStep(LINE_CYCLES - HBLANK_CYCLES, LCD_StartScanline, line+1);
 }
 
 void GPU::FinishFrame(u32 lines) noexcept
@@ -1334,7 +1629,7 @@ void GPU::StartScanline(u32 line) noexcept
     else
         DispStat[1] &= ~(1<<2);
 
-    NDS.ScheduleEvent(Event_LCD, true, HBLANK_CYCLES, LCD_StartHBlank, line);
+    NextStep(HBLANK_CYCLES, LCD_StartHBlank, line);
 }
 
 
@@ -1364,6 +1659,9 @@ void GPU::Restart3DFrame() noexcept
 
 void GPU::SetDispStat(u32 cpu, u16 val, u16 mask) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
     const u16 ro_mask = 0x0047;
 
     val &= (mask & ~ro_mask);
@@ -1371,10 +1669,16 @@ void GPU::SetDispStat(u32 cpu, u16 val, u16 mask) noexcept
     DispStat[cpu] |= val;
 
     VMatch[cpu] = (DispStat[cpu] >> 8) | ((DispStat[cpu] & 0x80) << 1);
+#ifdef MELONDS_NDS_ONLY
+    Replan();
+#endif
 }
 
 void GPU::SetVCount(u16 val, u16 mask) noexcept
 {
+#ifdef MELONDS_NDS_ONLY
+    Sync();
+#endif
     // the VCount register is 9 bits wide
     val &= mask & 0x1FF;
 
@@ -1388,6 +1692,9 @@ void GPU::SetVCount(u16 val, u16 mask) noexcept
 
     GPU3D.AbortFrame = true; // CHECKME: this probably shouldn't be done if the vcount written is the same as the vcount of the next scanline
     VCountOverride = true;
+#ifdef MELONDS_NDS_ONLY
+    Replan();
+#endif
 }
 
 template <u32 Size, u32 MappingGranularity>

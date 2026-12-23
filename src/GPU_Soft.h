@@ -22,6 +22,9 @@
 #include "GPU.h"
 #include "GPU2D_Soft.h"
 #include "GPU3D_Soft.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/video/compose.h"
+#endif
 
 namespace melonDS
 {
@@ -41,13 +44,20 @@ public:
     void SetRenderSettings(RendererSettings& settings) override;
 
     void DrawScanline(u32 line) override;
+#ifdef __SYMBIAN32__
+    bool SkipLine(u32 line) override { return belle::compose::SkipLine(line); }
+#endif
     void DrawSprites(u32 line) override;
 
-    void VBlank() override {};
+    void VBlank() override;
     void VBlankEnd() override {};
 
     void AllocCapture(u32 bank, u32 start, u32 len) override {};
+#ifdef __SYMBIAN32__
+    void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete) override { belle::compose::ReleaseCapture(bank); }
+#else
     void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete) override {};
+#endif
 
     bool GetFramebuffers(void** top, void** bottom) override;
 

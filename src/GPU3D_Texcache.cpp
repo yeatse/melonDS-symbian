@@ -1,5 +1,7 @@
 #include "GPU3D_Texcache.h"
 
+#include <algorithm>
+
 namespace melonDS
 {
 
@@ -65,13 +67,33 @@ inline u32 ConvertRGB5ToBGR8(u16 val)
 }
 inline u32 ConvertRGB5ToRGB6(u16 val)
 {
-    u8 r = (val & 0x1F) << 1;
-    u8 g = (val & 0x3E0) >> 4;
-    u8 b = (val & 0x7C00) >> 9;
-    if (r) r++;
-    if (g) g++;
-    if (b) b++;
-    return (u32)r | ((u32)g << 8) | ((u32)b << 16);
+    // 2 * c + 1 for each component except zero
+    const u32 c = (val & 0x1Fu) | (val & 0x3E0u) << 3 | (val & 0x7C00u) << 6;
+    return c * 2 + (((c + 0x1F1F1F) >> 5) & 0x010101);
+}
+
+template <int outputFmt>
+inline u32 ConvertColor(u16 color)
+{
+    switch (outputFmt)
+    {
+    case outputFmt_RGB6A5: return ConvertRGB5ToRGB6(color);
+    case outputFmt_RGBA8: return ConvertRGB5ToRGB8(color);
+    default: return ConvertRGB5ToBGR8(color);
+    }
+}
+template <int outputFmt>
+constexpr u32 Opaque = outputFmt == outputFmt_RGB6A5 ? 0x1F000000 : 0xFF000000;
+
+// A texture as a plain piece of memory. Only those that wrap around at the
+// end of the memory have to be copied.
+static const u8* Linear(u32 addr, u32 size, std::vector<u8>& copy, GPU& gpu)
+{
+    addr &= sizeof(gpu.VRAMFlat_Texture) - 1;
+    if (addr + size <= sizeof(gpu.VRAMFlat_Texture)) return gpu.VRAMFlat_Texture + addr;
+    copy.resize(size);
+    for (u32 i = 0; i < size; i++) copy[i] = gpu.ReadVRAMFlat_Texture<u8>(addr + i);
+    return copy.data();
 }
 
 template <int outputFmt>
@@ -99,131 +121,84 @@ void ConvertBitmapTexture(u32 width, u32 height, u32* output, u32 addr, GPU& gpu
 template void ConvertBitmapTexture<outputFmt_RGB6A5>(u32 width, u32 height, u32* output, u32 addr, GPU& gpu);
 
 template <int outputFmt>
-void ConvertCompressedTexture(u32 width, u32 height, u32* output, u32 addr, u32 addrAux, u32 palAddr, GPU& gpu)
+void ConvertCompressedTexture(u32 width, u32 height, u32* output, u32 addr, u32 addrAux, u32 palAddr, u32& palFirst, u32& palLast, GPU& gpu)
 {
+    std::vector<u8> copies[2];
+    const u32* data = (const u32*)Linear(addr, width * height / 4, copies[0], gpu);
+    const u16* aux = (const u16*)Linear(addrAux, width * height / 8, copies[1], gpu);
+    u32 colors[4], last = ~0u;
+    u32 first = 0x3FFF, final = 0;
     // we process a whole block at the time
-    for (int y = 0; y < height / 4; y++)
+    for (u32 y = 0; y < height; y += 4, output += width * 3)
     {
-        for (int x = 0; x < width / 4; x++)
+        for (u32 x = 0; x < width; x += 4, output += 4)
         {
-            u32 data = gpu.ReadVRAMFlat_Texture<u32>(addr + (x + y * (width / 4))*4);
-            u16 auxData = gpu.ReadVRAMFlat_Texture<u16>(addrAux + (x + y * (width / 4))*2);
-
-            u32 paletteOffset = palAddr + (auxData & 0x3FFF) * 4;
-            u16 color0 = gpu.ReadVRAMFlat_TexPal<u16>(paletteOffset) | 0x8000;
-            u16 color1 = gpu.ReadVRAMFlat_TexPal<u16>(paletteOffset+2) | 0x8000;
-            u16 color2 = gpu.ReadVRAMFlat_TexPal<u16>(paletteOffset+4) | 0x8000;
-            u16 color3 = gpu.ReadVRAMFlat_TexPal<u16>(paletteOffset+6) | 0x8000;
-
-            switch ((auxData >> 14) & 0x3)
+            const u32 auxData = *aux++;
+            if (auxData != last)
             {
-            case 0:
-                color3 = 0;
-                break;
-            case 1:
+                last = auxData;
+                const u32 entry = auxData & 0x3FFF;
+                first = std::min(first, entry);
+                final = std::max(final, entry);
+                const u32 offset = palAddr + entry * 4;
+                const u16 color0 = gpu.ReadVRAMFlat_TexPal<u16>(offset), color1 = gpu.ReadVRAMFlat_TexPal<u16>(offset + 2);
+                constexpr u32 opaque = Opaque<outputFmt>;
+                colors[0] = ConvertColor<outputFmt>(color0) | opaque;
+                colors[1] = ConvertColor<outputFmt>(color1) | opaque;
+                switch (auxData >> 14)
                 {
-                    u32 r0 = color0 & 0x001F;
-                    u32 g0 = color0 & 0x03E0;
-                    u32 b0 = color0 & 0x7C00;
-                    u32 r1 = color1 & 0x001F;
-                    u32 g1 = color1 & 0x03E0;
-                    u32 b1 = color1 & 0x7C00;
-
-                    u32 r = (r0 + r1) >> 1;
-                    u32 g = ((g0 + g1) >> 1) & 0x03E0;
-                    u32 b = ((b0 + b1) >> 1) & 0x7C00;
-                    color2 = r | g | b | 0x8000;
+                case 0:
+                    colors[2] = ConvertColor<outputFmt>(gpu.ReadVRAMFlat_TexPal<u16>(offset + 4)) | opaque;
+                    colors[3] = 0;
+                    break;
+                case 1:
+                    colors[2] = ConvertColor<outputFmt>(ColorAvg(color0, color1)) | opaque;
+                    colors[3] = 0;
+                    break;
+                case 2:
+                    colors[2] = ConvertColor<outputFmt>(gpu.ReadVRAMFlat_TexPal<u16>(offset + 4)) | opaque;
+                    colors[3] = ConvertColor<outputFmt>(gpu.ReadVRAMFlat_TexPal<u16>(offset + 6)) | opaque;
+                    break;
+                case 3:
+                    colors[2] = ConvertColor<outputFmt>(Color5of3(color0, color1)) | opaque;
+                    colors[3] = ConvertColor<outputFmt>(Color3of5(color0, color1)) | opaque;
+                    break;
                 }
-                color3 = 0;
-                break;
-            case 2:
-                break;
-            case 3:
-                {
-                    u32 r0 = color0 & 0x001F;
-                    u32 g0 = color0 & 0x03E0;
-                    u32 b0 = color0 & 0x7C00;
-                    u32 r1 = color1 & 0x001F;
-                    u32 g1 = color1 & 0x03E0;
-                    u32 b1 = color1 & 0x7C00;
-
-                    u32 r = (r0*5 + r1*3) >> 3;
-                    u32 g = ((g0*5 + g1*3) >> 3) & 0x03E0;
-                    u32 b = ((b0*5 + b1*3) >> 3) & 0x7C00;
-
-                    color2 = r | g | b | 0x8000;
-                }
-                {
-                    u32 r0 = color0 & 0x001F;
-                    u32 g0 = color0 & 0x03E0;
-                    u32 b0 = color0 & 0x7C00;
-                    u32 r1 = color1 & 0x001F;
-                    u32 g1 = color1 & 0x03E0;
-                    u32 b1 = color1 & 0x7C00;
-
-                    u32 r = (r0*3 + r1*5) >> 3;
-                    u32 g = ((g0*3 + g1*5) >> 3) & 0x03E0;
-                    u32 b = ((b0*3 + b1*5) >> 3) & 0x7C00;
-
-                    color3 = r | g | b | 0x8000;
-                }
-                break;
             }
-
-            // in 2020 our default data types are big enough to be used as lookup tables...
-            u64 packed = color0 | ((u64)color1 << 16) | ((u64)color2 << 32) | ((u64)color3 << 48);
-
-            for (int j = 0; j < 4; j++)
+            u32 block = *data++;
+            u32* row = output;
+            for (u32 j = 0; j < 4; j++, block >>= 8, row += width)
             {
-                for (int i = 0; i < 4; i++)
-                {
-                    u32 colorIdx = 16 * ((data >> 2 * (i + j * 4)) & 0x3);
-                    u16 color = (packed >> colorIdx) & 0xFFFF;
-                    u32 res;
-                    switch (outputFmt)
-                    {
-                    case outputFmt_RGB6A5: res = ConvertRGB5ToRGB6(color)
-                        | ((color & 0x8000) ? 0x1F000000 : 0); break;
-                    case outputFmt_RGBA8: res = ConvertRGB5ToRGB8(color)
-                        | ((color & 0x8000) ? 0xFF000000 : 0); break;
-                    case outputFmt_BGRA8: res = ConvertRGB5ToBGR8(color)
-                        | ((color & 0x8000) ? 0xFF000000 : 0); break;
-                    }
-                    output[x * 4 + i + (y * 4 + j) * width] = res;
-                }
+                row[0] = colors[block & 3];
+                row[1] = colors[(block >> 2) & 3];
+                row[2] = colors[(block >> 4) & 3];
+                row[3] = colors[(block >> 6) & 3];
             }
         }
     }
+    palFirst = first * 4;
+    palLast = final * 4 + 8;
 }
 
-template void ConvertCompressedTexture<outputFmt_RGB6A5>(u32, u32, u32*, u32, u32, u32, GPU&);
+template void ConvertCompressedTexture<outputFmt_RGB6A5>(u32, u32, u32*, u32, u32, u32, u32&, u32&, GPU&);
 
 template <int outputFmt, int X, int Y>
 void ConvertAXIYTexture(u32 width, u32 height, u32* output, u32 addr, u32 palAddr, GPU& gpu)
 {
-    for (int y = 0; y < height; y++)
+    std::vector<u8> copy;
+    const u8* src = Linear(addr, width * height, copy, gpu);
+    u32 colors[1 << Y], alphas[1 << X];
+    for (u32 i = 0; i < 1 << Y; i++) colors[i] = ConvertColor<outputFmt>(gpu.ReadVRAMFlat_TexPal<u16>(palAddr + i * 2));
+    for (u32 i = 0; i < 1 << X; i++)
     {
-        for (int x = 0; x < width; x++)
-        {
-            u8 val = gpu.ReadVRAMFlat_Texture<u8>(addr + x + y * width);
-
-            u32 idx = val & ((1 << Y) - 1);
-
-            u16 color = gpu.ReadVRAMFlat_TexPal<u16>(palAddr + idx * 2);
-            u32 alpha = (val >> Y) & ((1 << X) - 1);
-            if (X != 5)
-                alpha = alpha * 4 + alpha / 2;
-
-            u32 res;
-            switch (outputFmt)
-            {
-            case outputFmt_RGB6A5: res = ConvertRGB5ToRGB6(color) | alpha << 24; break;
-            // make sure full alpha == 255
-            case outputFmt_RGBA8: res = ConvertRGB5ToRGB8(color) | (alpha << 27 | (alpha & 0x1C) << 22); break;
-            case outputFmt_BGRA8: res = ConvertRGB5ToBGR8(color) | (alpha << 27 | (alpha & 0x1C) << 22); break;
-            }
-            output[x + y * width] = res;
-        }
+        const u32 alpha = X != 5 ? i * 4 + i / 2 : i;
+        // make sure full alpha == 255
+        alphas[i] = outputFmt == outputFmt_RGB6A5 ? alpha << 24 : alpha << 27 | (alpha & 0x1C) << 22;
+    }
+    for (u32 count = width * height; count; count--)
+    {
+        const u32 val = *src++;
+        *output++ = colors[val & ((1 << Y) - 1)] | alphas[val >> Y];
     }
 }
 
@@ -233,33 +208,18 @@ template void ConvertAXIYTexture<outputFmt_RGB6A5, 3, 5>(u32, u32, u32*, u32, u3
 template <int outputFmt, int colorBits>
 void ConvertNColorsTexture(u32 width, u32 height, u32* output, u32 addr, u32 palAddr, bool color0Transparent, GPU& gpu)
 {
-    for (int y = 0; y < height; y++)
+    const u32 size = width * height * colorBits / 8;
+    std::vector<u8> copy;
+    const u8* src = Linear(addr, size, copy, gpu);
+    u32 colors[1 << colorBits];
+    for (u32 i = 0; i < 1 << colorBits; i++)
+        colors[i] = ConvertColor<outputFmt>(gpu.ReadVRAMFlat_TexPal<u16>(palAddr + i * 2)) | Opaque<outputFmt>;
+    if (color0Transparent) colors[0] &= ~Opaque<outputFmt>;
+    for (u32 count = size; count; count--)
     {
-        for (int x = 0; x < width / (16 / colorBits); x++)
-        {
-            // smallest possible row is 8 pixels with 2bpp => fits in u16
-            u16 val = gpu.ReadVRAMFlat_Texture<u16>(addr + 2 * (x + y * (width / (16 / colorBits))));
-
-            for (int i = 0; i < 16 / colorBits; i++)
-            {
-                u32 index = val & ((1 << colorBits) - 1);
-                val >>= colorBits;
-                u16 color = gpu.ReadVRAMFlat_TexPal<u16>(palAddr + index * 2);
-
-                bool transparent = color0Transparent && index == 0;
-                u32 res;
-                switch (outputFmt)
-                {
-                case outputFmt_RGB6A5: res = ConvertRGB5ToRGB6(color)
-                    | (transparent ? 0 : 0x1F000000); break;
-                case outputFmt_RGBA8: res = ConvertRGB5ToRGB8(color)
-                    | (transparent ? 0 : 0xFF000000); break;
-                case outputFmt_BGRA8: res = ConvertRGB5ToBGR8(color)
-                    | (transparent ? 0 : 0xFF000000); break;
-                }
-                output[x * (16 / colorBits) + y * width + i] = res;
-            }
-        }
+        u32 val = *src++;
+        for (u32 i = 0; i < 8 / colorBits; i++, val >>= colorBits)
+            *output++ = colors[val & ((1 << colorBits) - 1)];
     }
 }
 

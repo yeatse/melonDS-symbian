@@ -221,6 +221,12 @@ public:
     template<typename T>
     void WriteVRAM_LCDC(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
+#ifdef __SYMBIAN32__
+        PendingLayers |= 15;
+#endif
         int bank;
 
         switch (addr & 0xFF8FC000)
@@ -286,6 +292,11 @@ public:
     }
 
 
+#ifdef MELONDS_NDS_ONLY
+    // Same as a sequence of ARM9 writes that stays inside 16 KiB
+    void WriteVRAMBlock(u32 addr, const void* src, u32 bytes) noexcept;
+#endif
+
     template<typename T>
     T ReadVRAM_ABG(u32 addr) const noexcept
     {
@@ -309,6 +320,12 @@ public:
     template<typename T>
     void WriteVRAM_ABG(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
+#ifdef __SYMBIAN32__
+        PendingLayers |= 1;
+#endif
         u32 mask = VRAMMap_ABG[(addr >> 14) & 0x1F];
 
         if (mask & (1<<0))
@@ -370,6 +387,12 @@ public:
     template<typename T>
     void WriteVRAM_AOBJ(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
+#ifdef __SYMBIAN32__
+        PendingLayers |= 4;
+#endif
         u32 mask = VRAMMap_AOBJ[(addr >> 14) & 0xF];
 
         if (mask & (1<<0))
@@ -419,6 +442,12 @@ public:
     template<typename T>
     void WriteVRAM_BBG(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
+#ifdef __SYMBIAN32__
+        PendingLayers |= 2;
+#endif
         u32 mask = VRAMMap_BBG[(addr >> 14) & 0x7];
 
         if (mask & (1<<2))
@@ -457,6 +486,12 @@ public:
     template<typename T>
     void WriteVRAM_BOBJ(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
+#ifdef __SYMBIAN32__
+        PendingLayers |= 8;
+#endif
         u32 mask = VRAMMap_BOBJ[(addr >> 14) & 0x7];
 
         if (mask & (1<<3))
@@ -486,6 +521,12 @@ public:
     template<typename T>
     void WriteVRAM_ARM7(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
+#ifdef __SYMBIAN32__
+        PendingLayers |= 15;
+#endif
         u32 mask = VRAMMap_ARM7[(addr >> 17) & 0x1];
 
         if (mask & (1<<2)) *(T*)&VRAM_C[addr & 0x1FFFF] = val;
@@ -548,6 +589,9 @@ public:
     template<typename T>
     void WritePalette(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
         addr &= 0x7FF;
 
         *(T*)&Palette[addr] = val;
@@ -566,6 +610,9 @@ public:
     template<typename T>
     void WriteOAM(u32 addr, T val)
     {
+#ifdef MELONDS_NDS_ONLY
+        Sync();
+#endif
         addr &= 0x7FF;
 
         *(T*)&OAM[addr] = val;
@@ -590,6 +637,24 @@ public:
     void BlankFrame() noexcept;
     void StartScanline(u32 line) noexcept;
     void StartHBlank(u32 line) noexcept;
+#ifdef MELONDS_NDS_ONLY
+    // The LCD keeps its own time. The scheduler only knows the next step that
+    // somebody has to notice when it happens (interrupts, DMAs, VBlank). The
+    // others wait until then, or until a CPU looks at or changes anything that
+    // they depend on.
+    void Sync() noexcept;
+    // For a CPU that watches the LCD: the next step ends its slice.
+    void Watch() noexcept;
+    // A step may have become important.
+    void Replan() noexcept;
+    void LineEvent(u32) noexcept;
+    // Tells the scheduler about the next step, whatever it is, for savestates.
+    void ExposeStep() noexcept;
+    void RestoreStep() noexcept;
+    u64 StepTime = UINT64_MAX;
+    // What the interrupts that did not happen would have cost the ARM9
+    u32 MutedCycles = 0;
+#endif
 
     void Restart3DFrame() noexcept;
 
@@ -673,6 +738,16 @@ public:
     melonDS::GPU2D GPU2D_B;
     melonDS::GPU3D GPU3D;
 
+#ifdef __SYMBIAN32__
+    // One pending bit for each BG/OBJ address space. A mapping change,
+    // capture or LCDC access can affect a different engine on a later line.
+    u32 PendingLayers = 15;
+    // Lines until a register write has settled in the latches of both 2D
+    // engines. After that, lines without any new state repeat the previous
+    // one, see SkipLine.
+    static constexpr u32 SettleLines = 4;
+    u32 Unsettled = SettleLines;
+#endif
     NonStupidBitField<128*1024/VRAMDirtyGranularity> VRAMDirty[9] {};
     VRAMTrackingSet<512*1024, 16*1024> VRAMDirty_ABG {};
     VRAMTrackingSet<256*1024, 16*1024> VRAMDirty_AOBJ {};
@@ -687,16 +762,16 @@ public:
     VRAMTrackingSet<512*1024, 128*1024> VRAMDirty_Texture {};
     VRAMTrackingSet<128*1024, 16*1024> VRAMDirty_TexPal {};
 
-    u8 VRAMFlat_ABG[512*1024] {};
-    u8 VRAMFlat_BBG[128*1024] {};
-    u8 VRAMFlat_AOBJ[256*1024] {};
-    u8 VRAMFlat_BOBJ[128*1024] {};
+    alignas(u64) u8 VRAMFlat_ABG[512*1024] {};
+    alignas(u64) u8 VRAMFlat_BBG[128*1024] {};
+    alignas(u64) u8 VRAMFlat_AOBJ[256*1024] {};
+    alignas(u64) u8 VRAMFlat_BOBJ[128*1024] {};
 
-    alignas(u16) u8 VRAMFlat_ABGExtPal[32*1024] {};
-    alignas(u16) u8 VRAMFlat_BBGExtPal[32*1024] {};
+    alignas(u64) u8 VRAMFlat_ABGExtPal[32*1024] {};
+    alignas(u64) u8 VRAMFlat_BBGExtPal[32*1024] {};
 
-    alignas(u16) u8 VRAMFlat_AOBJExtPal[8*1024] {};
-    alignas(u16) u8 VRAMFlat_BOBJExtPal[8*1024] {};
+    alignas(u64) u8 VRAMFlat_AOBJExtPal[8*1024] {};
+    alignas(u64) u8 VRAMFlat_BOBJExtPal[8*1024] {};
 
     alignas(u64) u8 VRAMFlat_Texture[512*1024] {};
     alignas(u64) u8 VRAMFlat_TexPal[128*1024] {};
@@ -771,6 +846,8 @@ private:
             {
                 memcpy(dst, fastAccess, VRAMDirtyGranularity);
             }
+            else if (!mappings[*it / VRAMBitsPerMapping])
+                memset(dst, 0, VRAMDirtyGranularity);
             else
             {
                 for (u32 i = 0; i < VRAMDirtyGranularity; i += 8)
@@ -793,6 +870,18 @@ private:
     void GetCaptureInfo(int* info, u16** cbf, int len);
 
     void SetDispStatIRQ(int cpu, int num);
+    void NextStep(u32 delay, u32 kind, u32 line) noexcept;
+    void SetHBlankIRQ() noexcept;
+#ifdef MELONDS_NDS_ONLY
+    void RunSteps(u64 until) noexcept;
+    u64 NextNotable() noexcept;
+    u32 StepKind = 0, StepLine = 0;
+    // Until the next notable step the HBlank handler of the ARM9 would not do
+    // anything, so it is not called.
+    u32 HBlankMuted = 0; // cycles of the ARM9 for each
+    static constexpr u32 MutedLines = 32;
+    bool Stepping = false;
+#endif
 
     bool UsesDisplayFIFO();
     void SampleDisplayFIFO(u32 offset, u32 num);
@@ -845,6 +934,8 @@ public:
     virtual void SetRenderSettings(RendererSettings& settings) = 0;
 
     virtual void DrawScanline(u32 line) = 0;
+    // Extends the batch of the previous line, if this one is the same.
+    virtual bool SkipLine(u32 line) { return false; }
     virtual void DrawSprites(u32 line) = 0;
 
     virtual void Start3DRendering() { Rend3D->RenderFrame(); }

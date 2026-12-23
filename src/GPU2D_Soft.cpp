@@ -18,6 +18,9 @@
 
 #include "GPU_Soft.h"
 #include "GPU_ColorOp.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/video/compose.h"
+#endif
 
 namespace melonDS
 {
@@ -117,6 +120,13 @@ u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
 void SoftRenderer2D::DrawScanline(u32 line)
 {
     u32* dst = Parent.Output2D[GPU2D.Num];
+#ifdef __SYMBIAN32__
+    // A mode switch or capture can demand the row prepared one HBlank
+    // ago. Reuse its latched attributes and coherent OBJ VRAM on the CPU.
+    u32 disp;
+    if (const u16* original = belle::compose::SpriteState(GPU2D.Num, disp))
+        DrawObjectRow(line, original, disp, true);
+#endif
 
     if (!GPU2D.Enabled)
     {
@@ -345,8 +355,16 @@ void SoftRenderer2D::DrawScanline_BGOBJ(u32 line, u32* dst)
         case 7: DrawScanlineBGMode7(line); break;
     }
 
+#ifdef MELONDS_NDS_ONLY
+    // With neither a color effect nor a second target, even translucent
+    // objects and 3D pixels select the top layer unchanged.
+    if (!(GPU2D.BlendCnt & 0x3FC0))
+    {
+        memcpy(dst, BGOBJLine, 256 * sizeof(u32));
+        return;
+    }
+#endif
     // color special effects
-    // can likely be optimized
 
     for (int i = 0; i < 256; i++)
     {
@@ -441,6 +459,64 @@ void SoftRenderer2D::DrawBG_Text(u32 line, u32 bgnum)
     }
     else
         tilemapaddr += ((yoff & 0xF8) << 3);
+
+#ifdef MELONDS_NDS_ONLY
+    if constexpr (!mosaic)
+    {
+        // Fetch a row of one tile at a time. Fully transparent rows need
+        // neither window tests nor any palette or destination accesses.
+        const u32 layer = 1u << bgnum;
+        auto drawTiles = [&]<bool wide>()
+        {
+            constexpr unsigned shift = wide ? 3 : 2;
+            for (unsigned i = 0; i < 256;)
+            {
+                const unsigned x = xoff + i;
+                const unsigned first = x & 7;
+                const unsigned count = std::min(8 - first, 256 - i);
+                const u32 entry = (tilemapaddr + ((x & 0xf8) >> 2) +
+                                    ((x & widexmask) << 3)) & bgvrammask;
+                const u16 tile = *(const u16*)&bgvram[entry];
+                const unsigned row = (yoff & 7) ^ ((tile >> 11 & 1) * 7);
+                const u32 address = (tilesetaddr + ((((tile & 1023) << 3) | row) << shift)) & bgvrammask;
+                // Both VRAM masks end on an eight-byte boundary.
+                const auto* data = &bgvram[address];
+                const u32 lo = *(const u32*)data;
+                const u32 hi = wide ? *(const u32*)(data + 4) : 0;
+                if (lo | hi)
+                {
+                    const u16* colors = pal;
+                    if constexpr (wide)
+                    {
+                        if (extpal) colors = GPU2D.GetBGExtPal(extpalslot, tile >> 12);
+                    }
+                    else
+                        colors += (tile & 0xf000) >> 8;
+                    const unsigned flip = ((tile >> 10) & 1) * 7;
+                    auto paint = [&](unsigned j)
+                    {
+                        const unsigned pos = (first + j) ^ flip;
+                        const unsigned index = wide ? data[pos] : ((lo >> (4 * pos)) & 15);
+                        if (index && (WindowMask[i+j] & layer))
+                            DrawPixel(&BGOBJLine[i+j], colors[index], layer << 24);
+                    };
+                    if (count == 8)
+                    {
+                        for (unsigned j = 0; j < 8; ++j) paint(j);
+                    }
+                    else
+                    {
+                        for (unsigned j = 0; j < count; ++j) paint(j);
+                    }
+                }
+                i += count;
+            }
+        };
+        if (bgcnt & (1<<7)) drawTiles.template operator()<true>();
+        else drawTiles.template operator()<false>();
+        return;
+    }
+#endif
 
     u16 curtile;
     u16* curpal;
@@ -1027,25 +1103,56 @@ void SoftRenderer2D::DrawSprites(u32 line)
     if (!GPU2D.Enabled)
         return;
 
+#ifdef __SYMBIAN32__
+    const u32 mask = 4u << GPU2D.Num;
+    const bool dirty = GPU.PendingLayers & mask;
+    if (!dirty)
+    {
+        // Still latch OAM and OBJ control one line ahead.
+        if (belle::compose::Sprites(GPU2D.Num, -1, -1)) return;
+        DrawObjectRow(line, (const u16*)&GPU.OAM[GPU2D.Num ? 0x400 : 0], GPU2D.DispCnt, GPU2D.OBJEnable);
+        return;
+    }
+    GPU.PendingLayers &= ~mask;
+#endif
     if (GPU2D.Num == 0)
     {
         auto objDirty = GPU.VRAMDirty_AOBJ.DeriveState(GPU.VRAMMap_AOBJ, GPU);
+#ifdef __SYMBIAN32__
+        const bool changed = GPU.MakeVRAMFlat_AOBJCoherent(objDirty);
+        if (belle::compose::Sprites(0, changed ? objDirty.Min() : -1, changed ? objDirty.Max() : -1))
+            return;
+#else
         GPU.MakeVRAMFlat_AOBJCoherent(objDirty);
+#endif
     }
     else
     {
         auto objDirty = GPU.VRAMDirty_BOBJ.DeriveState(GPU.VRAMMap_BOBJ, GPU);
+#ifdef __SYMBIAN32__
+        const bool changed = GPU.MakeVRAMFlat_BOBJCoherent(objDirty);
+        if (belle::compose::Sprites(1, changed ? objDirty.Min() : -1, changed ? objDirty.Max() : -1))
+            return;
+#else
         GPU.MakeVRAMFlat_BOBJCoherent(objDirty);
+#endif
     }
 
+    DrawObjectRow(line, (const u16*)&GPU.OAM[GPU2D.Num ? 0x400 : 0], GPU2D.DispCnt, GPU2D.OBJEnable);
+}
+
+void SoftRenderer2D::DrawObjectRow(u32 line, const u16* original, u32 disp, bool enabled)
+{
+    SpriteOAM = original;
+    SpriteDisp = disp;
     NumSprites = 0;
     memset(OBJLine, 0, sizeof(OBJLine));
     memset(OBJWindow, 0, sizeof(OBJWindow));
 
-    if (!GPU2D.OBJEnable)
+    if (!enabled)
         return;
 
-    u16* oam = (u16*)&GPU.OAM[GPU2D.Num ? 0x400 : 0];
+    const u16* oam = SpriteOAM;
 
     const s32 spritewidth[16] =
     {
@@ -1064,7 +1171,7 @@ void SoftRenderer2D::DrawSprites(u32 line)
 
     for (int sprnum = 0; sprnum < 128; sprnum++)
     {
-        u16* attrib = &oam[sprnum*4];
+        const u16* attrib = &oam[sprnum*4];
 
         u16 sprtype = (attrib[0] >> 8) & 0x3;
         if (sprtype == 2) // disabled
@@ -1144,9 +1251,9 @@ void SoftRenderer2D::DrawSpritePixel(int color, u32 pixelattr, s32 xpos)
 template<bool window>
 void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheight, u32 width, u32 height, s32 xpos, s32 ypos)
 {
-    u16* oam = (u16*)&GPU.OAM[GPU2D.Num ? 0x400 : 0];
-    u16* attrib = &oam[num * 4];
-    u16* rotparams = &oam[(((attrib[1] >> 9) & 0x1F) * 16) + 3];
+    const u16* oam = SpriteOAM;
+    const u16* attrib = &oam[num * 4];
+    const u16* rotparams = &oam[(((attrib[1] >> 9) & 0x1F) * 16) + 3];
 
     u32 pixelattr = ((attrib[2] & 0x0C00) << 6) | OBJ_IsSprite | OBJ_IsOpaque;
     u32 tilenum = attrib[2] & 0x03FF;
@@ -1202,9 +1309,9 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
         pixelattr |= (0xC0000000 | (alpha << 24));
 
         u32 pixelsaddr;
-        if (GPU2D.DispCnt & 0x40)
+        if (SpriteDisp & 0x40)
         {
-            if (GPU2D.DispCnt & 0x20)
+            if (SpriteDisp & 0x20)
             {
                 // 'reserved'
                 // draws nothing
@@ -1213,13 +1320,13 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
             }
             else
             {
-                pixelsaddr = tilenum << (7 + ((GPU2D.DispCnt >> 22) & 0x1));
+                pixelsaddr = tilenum << (7 + ((SpriteDisp >> 22) & 0x1));
                 ytilefactor = ((width >> 8) * 2);
             }
         }
         else
         {
-            if (GPU2D.DispCnt & 0x20)
+            if (SpriteDisp & 0x20)
             {
                 pixelsaddr = ((tilenum & 0x01F) << 4) + ((tilenum & 0x3E0) << 7);
                 ytilefactor = (256 * 2);
@@ -1249,9 +1356,9 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
     else
     {
         u32 pixelsaddr = tilenum;
-        if (GPU2D.DispCnt & (1<<4))
+        if (SpriteDisp & (1<<4))
         {
-            pixelsaddr <<= ((GPU2D.DispCnt >> 20) & 0x3);
+            pixelsaddr <<= ((SpriteDisp >> 20) & 0x3);
             ytilefactor = (width >> 11) << ((attrib[0] & 0x2000) ? 1:0);
         }
         else
@@ -1271,7 +1378,7 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
 
             if (!window)
             {
-                if (!(GPU2D.DispCnt & (1<<31)))
+                if (!(SpriteDisp & (1<<31)))
                     pixelattr |= OBJ_StandardPal;
                 else
                     pixelattr |= ((attrib[2] & 0xF000) >> 4);
@@ -1326,8 +1433,8 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
 template<bool window>
 void SoftRenderer2D::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos, s32 ypos)
 {
-    u16* oam = (u16*)&GPU.OAM[GPU2D.Num ? 0x400 : 0];
-    u16* attrib = &oam[num * 4];
+    const u16* oam = SpriteOAM;
+    const u16* attrib = &oam[num * 4];
 
     u32 pixelattr = ((attrib[2] & 0x0C00) << 6) | OBJ_IsSprite | OBJ_IsOpaque;
     u32 tilenum = attrib[2] & 0x03FF;
@@ -1376,9 +1483,9 @@ void SoftRenderer2D::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos,
         pixelattr |= (0xC0000000 | (alpha << 24));
 
         u32 pixelsaddr = tilenum;
-        if (GPU2D.DispCnt & 0x40)
+        if (SpriteDisp & 0x40)
         {
-            if (GPU2D.DispCnt & 0x20)
+            if (SpriteDisp & 0x20)
             {
                 // 'reserved'
                 // draws nothing
@@ -1387,13 +1494,13 @@ void SoftRenderer2D::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos,
             }
             else
             {
-                pixelsaddr <<= (7 + ((GPU2D.DispCnt >> 22) & 0x1));
+                pixelsaddr <<= (7 + ((SpriteDisp >> 22) & 0x1));
                 pixelsaddr += (ypos * width * 2);
             }
         }
         else
         {
-            if (GPU2D.DispCnt & 0x20)
+            if (SpriteDisp & 0x20)
             {
                 pixelsaddr = ((tilenum & 0x01F) << 4) + ((tilenum & 0x3E0) << 7);
                 pixelsaddr += (ypos * 256 * 2);
@@ -1434,9 +1541,9 @@ void SoftRenderer2D::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos,
     else
     {
         u32 pixelsaddr = tilenum;
-        if (GPU2D.DispCnt & (1<<4))
+        if (SpriteDisp & (1<<4))
         {
-            pixelsaddr <<= ((GPU2D.DispCnt >> 20) & 0x3);
+            pixelsaddr <<= ((SpriteDisp >> 20) & 0x3);
             pixelsaddr += ((ypos >> 3) * (width >> 3)) << ((attrib[0] & 0x2000) ? 1:0);
         }
         else
@@ -1456,7 +1563,7 @@ void SoftRenderer2D::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos,
 
             if (!window)
             {
-                if (!(GPU2D.DispCnt & (1<<31)))
+                if (!(SpriteDisp & (1<<31)))
                     pixelattr |= OBJ_StandardPal;
                 else
                     pixelattr |= ((attrib[2] & 0xF000) >> 4);

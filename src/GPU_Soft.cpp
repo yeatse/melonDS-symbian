@@ -18,6 +18,10 @@
 
 #include "NDS.h"
 #include "GPU_Soft.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/app/profile.h"
+#include "../symbian/video/compose.h"
+#endif
 #include "GPU_ColorOp.h"
 
 namespace melonDS
@@ -72,14 +76,14 @@ void SoftRenderer::Stop()
 
 void SoftRenderer::PreSavestate()
 {
-    auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+    auto rend3d = static_cast<SoftRenderer3D*>(Rend3D.get());
     if (rend3d->IsThreaded())
         rend3d->SetupRenderThread();
 }
 
 void SoftRenderer::PostSavestate()
 {
-    auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+    auto rend3d = static_cast<SoftRenderer3D*>(Rend3D.get());
     if (rend3d->IsThreaded())
         rend3d->EnableRenderThread();
 }
@@ -87,13 +91,26 @@ void SoftRenderer::PostSavestate()
 
 void SoftRenderer::SetRenderSettings(RendererSettings& settings)
 {
-    auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+    auto rend3d = static_cast<SoftRenderer3D*>(Rend3D.get());
     rend3d->SetThreaded(settings.Threaded);
 }
 
 
+void SoftRenderer::VBlank()
+{
+#ifdef __SYMBIAN32__
+    // Finish sampling the current 3D texture before line 215 starts the next one.
+    belle::compose::Finish();
+#endif
+}
+
 void SoftRenderer::DrawScanline(u32 line)
 {
+#ifdef __SYMBIAN32__
+    if (!line) belle::compose::Begin();
+    belle::profile::Timer timer(belle::profile::sample.lines, (line & 31) == belle::profile::linePhase);
+    if (GPU.CaptureEnable && !line) ++belle::profile::sample.captured;
+#endif
     u32 *dstA, *dstB;
     u32 dstoffset = 256 * line;
     if (GPU.ScreenSwap)
@@ -107,10 +124,33 @@ void SoftRenderer::DrawScanline(u32 line)
         dstB = &Framebuffer[BackBuffer][0][dstoffset];
     }
 
+#ifdef __SYMBIAN32__
+    const u32 outputLine = line;
+#endif
     // the position used for drawing operations is based on VCOUNT
     line = GPU.VCount;
     if (line < 192)
     {
+#ifdef __SYMBIAN32__
+        auto submit = [outputLine](u32 engine, Renderer2D& renderer) {
+            auto& soft = static_cast<SoftRenderer2D&>(renderer);
+            return belle::compose::Line(engine, outputLine, soft.OBJLine, soft.OBJWindow);
+        };
+        if (!submit(0, *Rend2D_A))
+        {
+            if (GPU.CaptureEnable || ((GPU.GPU2D_A.DispCnt & 8) && (GPU.GPU2D_A.LayerEnable & 1)))
+                Output3D = Rend3D->GetLine(line);
+            Rend2D_A->DrawScanline(line);
+            DrawScanlineA(line, dstA);
+            ++belle::profile::sample.cpuLines;
+        }
+        if (!submit(1, *Rend2D_B))
+        {
+            Rend2D_B->DrawScanline(line);
+            DrawScanlineB(line, dstB);
+            ++belle::profile::sample.cpuLines;
+        }
+#else
         // retrieve 3D output
         Output3D = Rend3D->GetLine(line);
 
@@ -122,8 +162,13 @@ void SoftRenderer::DrawScanline(u32 line)
         DrawScanlineA(line, dstA);
         DrawScanlineB(line, dstB);
 
+#endif
         // perform display capture if enabled
+#ifdef __SYMBIAN32__
+        if (GPU.CaptureEnable && !belle::compose::Capturing())
+#else
         if (GPU.CaptureEnable)
+#endif
             DoCapture(line);
     }
     else
@@ -143,8 +188,10 @@ void SoftRenderer::DrawScanline(u32 line)
     if (GPU.ScreensEnabled)
     {
         // expand the color from 6-bit to 8-bit
+#ifndef __SYMBIAN32__
         ExpandColor(dstA);
         ExpandColor(dstB);
+#endif
     }
     else
     {
@@ -303,6 +350,9 @@ void SoftRenderer::DoCapture(u32 line)
     }
 
     static_assert(VRAMDirtyGranularity == 512);
+#ifdef __SYMBIAN32__
+    GPU.PendingLayers = 15;
+#endif
     GPU.VRAMDirty[dstvram][(dstaddr * 2) / VRAMDirtyGranularity] = true;
 
     switch ((captureCnt >> 29) & 0x3)

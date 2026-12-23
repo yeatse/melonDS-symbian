@@ -51,6 +51,9 @@ public:
 
     void UpdateRegistersPreDraw(bool reset);
     void UpdateRegistersPostDraw(bool reset);
+    // The only effect of the two functions above on a line that is not the
+    // last one and follows some lines without a register write or mosaic
+    void StepReference();
     void UpdateWindows(u32 line);
 
     u16* GetBGExtPal(u32 slot, u32 pal);

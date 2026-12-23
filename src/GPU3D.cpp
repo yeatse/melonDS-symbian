@@ -25,9 +25,33 @@
 #include "GPU3D_Soft.h"
 #include "Platform.h"
 #include "GPU3D.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/cpu/math_unit.h"
+#endif
 
 namespace melonDS
 {
+
+// ARM11 has no integer divider and a 64-bit quotient goes through a slow
+// libgcc loop. Geometry divides per vertex and per clipped edge. Most of
+// those quotients fit 32 bits: estimate with VFPv2, then correct with the
+// integer product and remainder, so the result is the truncated C quotient.
+[[gnu::always_inline]] static inline s64 Quotient(s64 num, s32 den)
+{
+#ifdef __SYMBIAN32__
+    s64 q, r;
+    if (__builtin_expect(den != 0, true) && belle::math_unit::Divide(num, den, q, r))
+        return q;
+#endif
+    return num / den;
+}
+// Unsigned 32-bit quotient. Both operands are exact in binary64, and a
+// nonintegral quotient is at least 1/den (> 2^-32) from the next integer,
+// far above the rounding error of a 53-bit significand.
+[[gnu::always_inline]] static inline u32 Quotient32(u32 num, u32 den)
+{
+    return u32(double(num) / double(den));
+}
 using Platform::Log;
 using Platform::LogLevel;
 
@@ -147,6 +171,25 @@ GPU3D::GPU3D(melonDS::GPU& gpu) noexcept :
 {
 }
 
+
+#ifdef MELONDS_NDS_ONLY
+// Two banks of each
+alignas(32) static GeoVertex VertexRAM[6144 * 2];
+alignas(32) static GeoPolygon PolygonRAM[2048 * 2];
+alignas(32) static u32 PolygonKeys[2048 * 2]; // SortKey << 11 | index
+
+// Two aligned halfwords as one word
+typedef u32 __attribute__((may_alias)) PairWord;
+static inline PairWord& Pair(s16* p) { return *reinterpret_cast<PairWord*>(p); }
+#endif
+
+// Planes of the view volume a point lies beyond: +X, -X, +Y, -Y, +Z, -Z
+static inline u32 PlanesCrossed(const s32* p)
+{
+    const s32 w = p[3];
+    return (p[0] > w) | (p[0] < -w) << 1 | (p[1] > w) << 2 | (p[1] < -w) << 3 | (p[2] > w) << 4 | (p[2] < -w) << 5;
+}
+
 void Vertex::DoSavestate(Savestate* file) noexcept
 {
     file->VarArray(Position, sizeof(Position));
@@ -154,6 +197,7 @@ void Vertex::DoSavestate(Savestate* file) noexcept
     file->VarArray(TexCoords, sizeof(TexCoords));
 
     file->Bool32(&Clipped);
+    if (!file->Saving) Outside = PlanesCrossed(Position);
 
     file->VarArray(FinalPosition, sizeof(FinalPosition));
     file->VarArray(FinalColor, sizeof(FinalColor));
@@ -185,6 +229,9 @@ void GPU3D::Reset() noexcept
     CmdPIPE.Clear();
 
     CmdStallQueue.Clear();
+#ifdef MELONDS_NDS_ONLY
+    CmdOverflow.clear();
+#endif
 
     ZeroDotWLimit = 0xFFFFFF;
 
@@ -210,7 +257,7 @@ void GPU3D::Reset() noexcept
     MatrixLoadIdentity(VecMatrix);
     MatrixLoadIdentity(TexMatrix);
 
-    ClipMatrixDirty = true;
+    DirtyClipMatrix();
     UpdateClipMatrix();
 
     memset(Viewport, 0, sizeof(Viewport));
@@ -282,17 +329,31 @@ void GPU3D::Reset() noexcept
     memset(VecTestResult, 0, 2*3);
 
     memset(TempVertexBuffer, 0, sizeof(TempVertexBuffer));
+#ifdef MELONDS_NDS_ONLY
+    HiddenWords = 0;
+    CurList = nullptr;
+    LatchAttributes();
+    DirtyClipMatrix();
+    TexGenVertex = false;
+    LightsDirty = LightVectorsDirty = ScreenDirty = true;
+#endif
     VertexNum = 0;
     VertexNumInPoly = 0;
     NumConsecutivePolygons = 0;
     LastStripPolygon = nullptr;
     NumOpaquePolygons = 0;
 
-    CurVertexRAM = &VertexRAM[0];
-    CurPolygonRAM = &PolygonRAM[0];
     NumVertices = 0;
     NumPolygons = 0;
     CurRAMBank = 0;
+#ifdef MELONDS_NDS_ONLY
+    Summary = RenderSummary = {};
+    RenderNumPolygons = 0;
+    SelectBank();
+#else
+    CurVertexRAM = &VertexRAM[0];
+    CurPolygonRAM = &PolygonRAM[0];
+#endif
 
     FlushRequest = 0;
     FlushAttributes = 0;
@@ -351,8 +412,20 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
 
     file->VarArray(ExecParams, 32*4);
     file->Var32(&ExecParamCount);
+#ifdef MELONDS_NDS_ONLY
+    // Without timing these fields are free for the rest of a skipped list
+    constexpr u32 marker = 0x5A000000;
+    CycleCount = marker | HiddenWords;
+    Timestamp = HiddenWords ? (const u8*)HiddenNext - NDS.MainRAM : 0;
+#endif
     file->Var32((u32*)&CycleCount);
     file->Var64(&Timestamp);
+#ifdef MELONDS_NDS_ONLY
+    HiddenWords = ((u32)CycleCount & 0xFF000000) == marker ? CycleCount & 0xFFFFFF : 0;
+    HiddenNext = (const u32*)(NDS.MainRAM + ((u32)Timestamp & NDS.MainRAMMask));
+    CurList = nullptr;
+    ListEnd = nullptr;
+#endif
 
     file->Var32(&MatrixMode);
 
@@ -379,6 +452,17 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     file->Var32(&VertexNumInPoly);
     file->Var32(&NumConsecutivePolygons);
 
+#ifdef MELONDS_NDS_ONLY
+    {
+        Vertex ordered[4];
+        for (u32 i = 0; i < 4; i++) ordered[i] = *TempVertices[i];
+        for (u32 i = 0; i < 4; i++)
+        {
+            TempVertexBuffer[i] = ordered[i];
+            TempVertices[i] = &TempVertexBuffer[i];
+        }
+    }
+#endif
     for (Vertex& vtx : TempVertexBuffer)
     {
         vtx.DoSavestate(file);
@@ -404,6 +488,9 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     file->Var32(&FlushRequest);
     file->Var32(&FlushAttributes);
 
+#ifdef MELONDS_NDS_ONLY
+    DoSavestateGeometry(file);
+#else
     for (Vertex& vtx : VertexRAM)
     {
         vtx.DoSavestate(file);
@@ -478,6 +565,8 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
         }
     }
 
+#endif
+
     CmdStallQueue.DoSavestate(file);
 
     file->Var32((u32*)&VertexPipeline);
@@ -488,14 +577,27 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
 
     if (!file->Saving)
     {
-        ClipMatrixDirty = true;
+        DirtyClipMatrix();
         UpdateClipMatrix();
 
+#ifdef MELONDS_NDS_ONLY
+        SelectBank();
+#else
         CurVertexRAM = &VertexRAM[CurRAMBank ? 6144 : 0];
         CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
+#endif
     }
 
     file->Var32(&RenderNumPolygons);
+#ifdef MELONDS_NDS_ONLY
+    for (u32 i = 0; i < 2048; i++)
+    {
+        const u32 bank = CurRAMBank ? 0 : 2048;
+        u32 index = bank + RenderOrder[i];
+        file->Var32(&index);
+        if (!file->Saving) RenderOrder[i] = index & 2047;
+    }
+#else
     if (file->Saving)
     {
         for (const Polygon* p : RenderPolygonRAM)
@@ -515,7 +617,15 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
             RenderPolygonRAM[i] = index == UINT32_MAX ? nullptr : &PolygonRAM[index];
         }
     }
+#endif
 
+#ifdef MELONDS_NDS_ONLY
+    if (file->Saving)
+    {
+        for (u32 i = 0; i < 3; i++) VertexColor[i] = Latch.Color[i] >> 12;
+        memcpy(TexCoords, Latch.TexCoords, sizeof(TexCoords));
+    }
+#endif
     file->VarArray(CurVertex, sizeof(s16)*3);
     file->VarArray(VertexColor, sizeof(u8)*3);
     file->VarArray(TexCoords, sizeof(s16)*2);
@@ -541,6 +651,12 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     file->Var32(&TexParam);
     file->Var32(&TexPalette);
 
+#ifdef MELONDS_NDS_ONLY
+    LatchAttributes();
+    DirtyClipMatrix();
+    TexGenVertex = (TexParam >> 30) == 3;
+    LightsDirty = LightVectorsDirty = ScreenDirty = true;
+#endif
     RenderFrameIdentical = false;
 }
 
@@ -679,17 +795,114 @@ void MatrixTranslate(s32* m, s32* s)
     m[15] += ((s64)s[0]*m[3] + (s64)s[1]*m[7] + (s64)s[2]*m[11]) >> 12;
 }
 
+#if defined(MELONDS_NDS_ONLY) && defined(__arm__) && !defined(__thumb__)
+// m = s*p for a matrix s whose last column is 0, 0, 0, 1. "rows" receives
+// the transposed product, all but its last column shifted left by 4. That
+// needs 28 bits; the bits above are the result.
+extern "C" __attribute__((naked, noinline)) u32 AffineClipMatrix(const s32* p, const s32* s, s32* m, s32* rows) noexcept
+{
+#define ELEMENT(j) \
+        "ldr r7, [r0, #" #j "*4]\n" \
+        "ldr r8, [r0, #" #j "*4+16]\n" \
+        "ldr r9, [r0, #" #j "*4+32]\n" \
+        "smull r10, r11, r4, r7\n" \
+        "smlal r10, r11, r5, r8\n" \
+        "smlal r10, r11, r6, r9\n" \
+        "lsr r10, r10, #12\n" \
+        "orr r10, r10, r11, lsl #20\n"
+#define LINEAR(i, j) ELEMENT(j) \
+        "eor r7, r10, r10, asr #31\n" \
+        "orr r12, r12, r7\n" \
+        "str r10, [r2], #4\n" \
+        "lsl r10, r10, #4\n" \
+        "str r10, [r3, #" #j "*16+" #i "*4]\n"
+#define ORIGIN(j) ELEMENT(j) \
+        "ldr r7, [r0, #" #j "*4+48]\n" \
+        "add r10, r10, r7\n" \
+        "str r10, [r2], #4\n" \
+        "str r10, [r3, #" #j "*16+12]\n"
+#define ROW "ldmia r1!, {r4-r7}\n"
+    asm("push {r4-r11, lr}\n"
+        "mov r12, #0\n"
+        ROW LINEAR(0, 0) LINEAR(0, 1) LINEAR(0, 2) LINEAR(0, 3)
+        ROW LINEAR(1, 0) LINEAR(1, 1) LINEAR(1, 2) LINEAR(1, 3)
+        ROW LINEAR(2, 0) LINEAR(2, 1) LINEAR(2, 2) LINEAR(2, 3)
+        ROW ORIGIN(0) ORIGIN(1) ORIGIN(2) ORIGIN(3)
+        "lsr r0, r12, #27\n"
+        "pop {r4-r11, pc}");
+#undef ROW
+#undef ORIGIN
+#undef LINEAR
+#undef ELEMENT
+}
+#define AFFINE_CLIP_MATRIX 1
+#endif
+
 void GPU3D::UpdateClipMatrix() noexcept
 {
     if (!ClipMatrixDirty) return;
     ClipMatrixDirty = false;
 
+#ifdef AFFINE_CLIP_MATRIX
+    if (!(PosMatrix[3] | PosMatrix[7] | PosMatrix[11] | (PosMatrix[15] ^ 0x1000)))
+    {
+        const s32* const p = ProjMatrix;
+        if (!(p[1] | p[2] | p[3] | p[4] | p[6] | p[7] | p[8] | p[9]))
+        {
+            // Scale and translation, or a perspective in the center
+            const s32 px = p[0], py = p[5], pz = p[10], pw = p[11];
+            const s32* m = PosMatrix;
+            s32 *out = ClipMatrix, *rows = ClipRows[0];
+            u32 large = 0;
+            const auto product = [](s32 a, s32 b) { return (s32)(((s64)a * b) >> 12); };
+            for (u32 i = 0; i < 3; i++, m += 4, out += 4, rows++)
+            {
+                const s32 z0 = m[2];
+                const s32 x = product(px, m[0]), y = product(py, m[1]), z = product(pz, z0), w = product(pw, z0);
+                out[0] = x;
+                out[1] = y;
+                out[2] = z;
+                out[3] = w;
+                rows[0] = x << 4;
+                rows[4] = y << 4;
+                rows[8] = z << 4;
+                rows[12] = w << 4;
+                large |= (x ^ (x >> 31)) | (y ^ (y >> 31)) | (z ^ (z >> 31)) | (w ^ (w >> 31));
+            }
+            rows[0] = out[0] = product(px, m[0]) + p[12];
+            rows[4] = out[1] = product(py, m[1]) + p[13];
+            rows[8] = out[2] = product(pz, m[2]) + p[14];
+            rows[12] = out[3] = product(pw, m[2]) + p[15];
+            ClipRowsValid = !(large >> 27);
+        }
+        else
+            ClipRowsValid = !AffineClipMatrix(ProjMatrix, PosMatrix, ClipMatrix, ClipRows[0]);
+        VertexSlow = !ClipRowsValid || TexGenVertex;
+        return;
+    }
+#endif
     memcpy(ClipMatrix, ProjMatrix, 16*4);
     MatrixMult4x4(ClipMatrix, PosMatrix);
+#ifdef MELONDS_NDS_ONLY
+    u32 large = 0;
+    for (u32 row = 0; row < 4; row++)
+    {
+        for (u32 i = 0; i < 3; i++)
+        {
+            const s32 v = ClipMatrix[i * 4 + row];
+            large |= v ^ (v >> 31);
+            ClipRows[row][i] = v << 4;
+        }
+        ClipRows[row][3] = ClipMatrix[12 + row];
+    }
+    ClipRowsValid = !(large >> 27);
+    VertexSlow = !ClipRowsValid || TexGenVertex;
+#endif
 }
 
 
 
+#ifndef MELONDS_NDS_ONLY
 void GPU3D::AddCycles(s32 num) noexcept
 {
     CycleCount += num;
@@ -786,16 +999,16 @@ void GPU3D::StallPolygonPipeline(s32 delay, s32 nonstalldelay) noexcept
             AddCycles(NormalPipeline + 1);
     }
 }
-
+#endif
 
 
 template<int comp, s32 plane, bool attribs>
-void ClipSegment(Vertex* outbuf, Vertex* vin, Vertex* vout)
+void ClipSegment(Vertex* outbuf, const Vertex* vin, const Vertex* vout)
 {
     s64 factor_num = vin->Position[3] - (plane*vin->Position[comp]);
     s32 factor_den = factor_num - (vout->Position[3] - (plane*vout->Position[comp]));
 
-#define INTERPOLATE(var)  { outbuf->var = (vin->var + ((vout->var - vin->var) * factor_num) / factor_den); }
+#define INTERPOLATE(var)  { outbuf->var = (vin->var + Quotient((vout->var - vin->var) * factor_num, factor_den)); }
 
     if (comp != 0) INTERPOLATE(Position[0]);
     if (comp != 1) INTERPOLATE(Position[1]);
@@ -814,6 +1027,7 @@ void ClipSegment(Vertex* outbuf, Vertex* vin, Vertex* vout)
     }
 
     outbuf->Clipped = true;
+    outbuf->Outside = 0;
 
 #undef INTERPOLATE
 }
@@ -932,6 +1146,506 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
            a->Position[3] == b->Position[3];
 }
 
+#ifdef MELONDS_NDS_ONLY
+// ClipSegment in double precision with a single division. The results can
+// differ in the last of twelve fractional bits.
+template<int comp, s32 plane>
+static void ClipEdge(Vertex* out, const Vertex* in, const Vertex* beyond) noexcept
+{
+    const s32 num = in->Position[3] - plane * in->Position[comp];
+    const s32 den = num - (beyond->Position[3] - plane * beyond->Position[comp]);
+    const double factor = (double)num / (double)den;
+    const auto between = [factor](s32 a, s32 b) {
+        // Exact products must not fall below their integer.
+        const double d = (double)(b - a) * factor;
+        return a + (s32)(d + (b < a ? -0x1p-16 : 0x1p-16));
+    };
+    const s32 w = between(in->Position[3], beyond->Position[3]);
+    for (int i = 0; i < 3; i++)
+        out->Position[i] = i == comp ? plane * w : between(in->Position[i], beyond->Position[i]);
+    out->Position[3] = w;
+    for (int i = 0; i < 3; i++)
+        out->Color[i] = in->Color[i] == beyond->Color[i] ? in->Color[i] : between(in->Color[i], beyond->Color[i]);
+    for (int i = 0; i < 2; i++) out->TexCoords[i] = between(in->TexCoords[i], beyond->TexCoords[i]);
+    out->Clipped = true;
+    out->Outside = 0;
+}
+
+// One side of the clipper above. The lists hold pointers, only the vertices
+// on the border are new. They come from "pool".
+template<int comp, s32 plane>
+static u32 ClipSide(const Vertex* const* in, const Vertex** out, u32 count, u32 start, Vertex*& pool) noexcept
+{
+    const auto outside = [](const Vertex* v) {
+        return plane > 0 ? v->Position[comp] > v->Position[3] : v->Position[comp] < -v->Position[3];
+    };
+    u32 c = start;
+    for (u32 i = 0; i < start; i++) out[i] = in[i];
+    for (u32 i = start; i < count; i++)
+    {
+        const Vertex* const v = in[i];
+        if (__builtin_expect(!outside(v), 1))
+        {
+            out[c++] = v;
+            continue;
+        }
+        const Vertex* const neighbors[2] = {in[i ? i - 1 : count - 1], in[i + 1 < count ? i + 1 : 0]};
+        for (const Vertex* n : neighbors)
+            if (!outside(n))
+            {
+                ClipEdge<comp, plane>(pool, v, n);
+                out[c++] = pool++;
+            }
+    }
+    return c;
+}
+template<int comp>
+static u32 ClipAxis(const Vertex** list, u32 count, u32 start, u32 sides, Vertex*& pool) noexcept
+{
+    const Vertex* other[10];
+    Vertex* v = pool;
+    if (sides & 1) count = ClipSide<comp, 1>(list, other, count, start, pool);
+    else memcpy(other, list, count * sizeof(*list));
+    if (sides & 2) count = ClipSide<comp, -1>(other, list, count, start, pool);
+    else memcpy(list, other, count * sizeof(*list));
+    for (; v < pool; v++)
+        for (s32& color : v->Color) color |= 0xFFF;
+    return count;
+}
+
+// Puts a vertex into vertex RAM and returns its place on the screen, with X in
+// the low half and Y in the upper one. W is truncated to 24 bits at this point.
+#if defined(__arm__) && !defined(__thumb__)
+extern "C" __attribute__((naked, noinline)) u32 FinishVertex(GeoVertex* out, const Vertex* in, const void* screen) noexcept
+{
+    asm("push {r4-r11, lr}\n"
+        "vldmia r2!, {d0-d4}\n"
+        "ldmia r1!, {r4-r11}\n"
+        "ldrb r12, [r1]\n"
+        "ldmia r2, {r1, r3, lr}\n"
+        // Five bits of color, extended to six
+        "lsr r8, r8, #12\n"
+        "cmp r8, #1\n"
+        "adc r8, r8, r8\n"
+        "lsr r9, r9, #12\n"
+        "cmp r9, #1\n"
+        "adc r9, r9, r9\n"
+        "lsr r10, r10, #12\n"
+        "cmp r10, #1\n"
+        "adc r10, r10, r10\n"
+        "orr r8, r8, r9, lsl #8\n"
+        "orr r8, r8, r10, lsl #16\n"
+        "orr r8, r8, r12, lsl #24\n"
+        "mov r10, #0x800000\n"
+        "sub r10, r10, #0x200\n"
+        "bics r7, r7, #0xff000000\n"
+        "beq 1f\n"
+        // One division for all three. A quotient below 2^10 that is not an
+        // integer lies at least 2^-25 away from the next one, so the bias
+        // only corrects the rounding of exact ones.
+        "lsl r12, r7, #1\n"
+        "vmov s14, r12\n"
+        "add r4, r7, r4\n"
+        "sub r5, r7, r5\n"
+        "vcvt.f64.s32 d7, s14\n"
+        "bic r4, r4, r4, asr #31\n"
+        "bic r5, r5, r5, asr #31\n"
+        "vmov s10, s11, r4, r5\n"
+        "vcvt.f64.s32 d6, s11\n"
+        "vcvt.f64.s32 d5, s10\n"
+        "vdiv.f64 d7, d0, d7\n"
+        "vmul.f64 d5, d5, d2\n"
+        "vmul.f64 d6, d6, d3\n"
+        "vmul.f64 d5, d5, d7\n"
+        "vmul.f64 d6, d6, d7\n"
+        "vadd.f64 d5, d5, d1\n"
+        "vadd.f64 d6, d6, d1\n"
+        "vcvt.s32.f64 s10, d5\n"
+        "vcvt.s32.f64 s11, d6\n"
+        "vmov r4, r5, s10, s11\n"
+        "cmp lr, #0\n"
+        "add r1, r1, r4\n"
+        "add r3, r3, r5\n"
+        "bne 1f\n"
+        "vmov s12, r6\n"
+        "vcvt.f64.s32 d6, s12\n"
+        "vmul.f64 d6, d6, d4\n"
+        "vmul.f64 d6, d6, d7\n"
+        "vcvt.s32.f64 s12, d6\n"
+        "vmov r10, s12\n"
+        "add r10, r10, #0x4000\n"
+        "sub r10, r10, #1\n"
+        "lsl r10, r10, #9\n"
+        "bic r10, r10, r10, asr #31\n"
+        "cmp r10, #0x1000000\n"
+        "mvnge r10, #0xff000000\n"
+        "1:\n"
+        "lsl r1, r1, #23\n"
+        "and r3, r3, #0xff\n"
+        "lsr r1, r1, #23\n"
+        "orr r1, r1, r3, lsl #16\n"
+        "stmia r0, {r1, r7, r8, r10, r11}\n"
+        "mov r0, r1\n"
+        "pop {r4-r11, pc}");
+}
+static_assert(offsetof(Vertex, TexCoords) == 28 && offsetof(Vertex, Clipped) == 32 && offsetof(GeoVertex, W) == 4 &&
+              offsetof(GeoVertex, Color) == 8 && offsetof(GeoVertex, Z) == 12 && offsetof(GeoVertex, S) == 16);
+#else
+static u32 FinishVertex(GeoVertex* out, const Vertex* in, const auto* screen) noexcept
+{
+    const s32 w = in->Position[3] & 0x00FFFFFF;
+    s32 x = screen->X, y = screen->Y, z = 0x7FFE00;
+    if (w != 0)
+    {
+        const double scale = 1.0 / (double)(w * 2);
+        x += (s32)((double)std::max(w + in->Position[0], 0) * screen->Width * scale + screen->Bias);
+        y += (s32)((double)std::max(w - in->Position[1], 0) * screen->Height * scale + screen->Bias);
+        if (!screen->WBuffer)
+            z = std::clamp(((s32)((double)in->Position[2] * screen->Depth * scale) + 0x3FFF) * 0x200, 0, 0xFFFFFF);
+    }
+    out->X = x &= 0x1FF;
+    out->Y = y &= 0xFF;
+    out->W = w;
+    out->Z = z;
+    for (u32 c = 0; c < 3; c++)
+    {
+        const s32 color = in->Color[c] >> 12;
+        out->Color[c] = color ? color * 2 + 1 : 0;
+    }
+    out->Clipped = in->Clipped;
+    out->S = in->TexCoords[0];
+    out->T = in->TexCoords[1];
+    return x | y << 16;
+}
+#endif
+
+// Room for the vertices that the clipper adds
+struct ClipSpace
+{
+    Vertex Pool[48];
+    const Vertex* List[10];
+};
+static __attribute__((noinline)) u32 Clip(ClipSpace& space, const Vertex* const* source, u32 count, u32 start, u32 beyond) noexcept
+{
+    const Vertex** const list = space.List;
+    for (u32 i = 0; i < count; i++) list[i] = source[i];
+    Vertex* next = space.Pool;
+    // A plane which no vertex crosses leaves the polygon as it is
+    if (beyond & 0x30) count = ClipAxis<2>(list, count, start, beyond >> 4, next);
+    if (beyond & 0x0C) count = ClipAxis<1>(list, count, start, beyond >> 2, next);
+    if (beyond & 0x03) count = ClipAxis<0>(list, count, start, beyond, next);
+    return count;
+}
+
+// "beyond" has a bit for each plane of the view volume that some vertex is
+// outside of.
+void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
+{
+    const u32 sides = PolygonMode & 0x1 ? 4 : 3;
+    u32 nverts = sides;
+
+    const GeoPolygon* const last = PolygonMode >= 2 ? LastStripPolygon : nullptr;
+    LastStripPolygon = nullptr;
+
+    if ((beyond & (1<<4)) && !(CurPolygonAttr & (1<<12))) return; // crosses the far plane
+
+    // culling
+    bool facingview;
+    {
+        // The sign is only uncertain for polygons that are seen from the
+        // edge. Equal vertices still give exactly zero.
+        const s32* const p0 = source[0]->Position;
+        const s32* const p1 = source[1]->Position;
+        const s32* const p2 = source[2]->Position;
+        const double x = p1[0], y = p1[1], w = p1[3];
+        const double ax = p0[0] - x, ay = p0[1] - y, aw = p0[3] - w;
+        const double bx = p2[0] - x, by = p2[1] - y, bw = p2[3] - w;
+        const double dot = x * (ay * bw - aw * by) + y * (aw * bx - ax * bw) + w * (ax * by - ay * bx);
+        facingview = dot <= 0;
+        if (!(CurPolygonAttr & (facingview ? 1<<7 : 1<<6)) && dot != 0) return;
+    }
+
+    // for strips, check whether we can attach to the previous polygon
+    // this requires two original vertices shared with the previous polygon, and that
+    // the two polygons be of the same type
+    u32 reused[2] = {};
+    u32 clipstart = 0;
+    if (last)
+    {
+        const u32 id0 = PolygonMode == 3 ? 3 : (NumConsecutivePolygons & 1) ? 2 : 0;
+        const u32 id1 = PolygonMode == 3 ? 2 : (NumConsecutivePolygons & 1) ? 1 : 2;
+        const u32 v0 = last->Base + last->Offset[id0], v1 = last->Base + last->Offset[id1];
+        if (last->NumVertices == sides && !CurVertexRAM[v0].Clipped && !CurVertexRAM[v1].Clipped)
+        {
+            reused[0] = v0;
+            reused[1] = v1;
+            clipstart = 2;
+        }
+    }
+
+    // detect lines
+    const int polytype = nverts == 3 &&
+        (ClipCoordsEqual(source[0], source[1]) ||
+         ClipCoordsEqual(source[0], source[2]) ||
+         ClipCoordsEqual(source[1], source[2]));
+
+    // Most polygons lie inside the view volume and skip the clipper
+    ClipSpace space;
+    const Vertex* const* final = source;
+    if (__builtin_expect(beyond, 0))
+    {
+        nverts = Clip(space, source, nverts, clipstart, beyond);
+        if (nverts == 0) return;
+        final = space.List;
+    }
+
+    // reject the polygon if it's not going to fit in polygon/vertex RAM
+    if (NumPolygons >= 2048 || NumVertices+nverts > 6144)
+    {
+        DispCnt |= (1<<13);
+        return;
+    }
+
+    GeoPolygon* const poly = &CurPolygonRAM[NumPolygons];
+    GeoVertex* out = &CurVertexRAM[NumVertices];
+    const bool wbuffer = FlushAttributes & 0x2;
+    if (__builtin_expect(ScreenDirty, 0))
+    {
+        ScreenDirty = false;
+        CurScreen = {1.0, 0x1p-28, (double)(s32)Viewport[4], (double)(s32)Viewport[5], 32768.0,
+                     (s32)Viewport[0], (s32)Viewport[3], wbuffer};
+    }
+
+    // Bounds of the polygon. The upper half of a point is its Y coordinate,
+    // so the bottom one is the greatest. The vertices that a strip shares are
+    // those of the last few polygons, within reach of an s8.
+    u32 first = 0, spread = 0, top = 192 << 16 | 256, bottom = 0, least = 0xFFFFFFFF, most = 0;
+    s32 depth = 0;
+    for (u32 i = 0; i < nverts; i++)
+    {
+        u32 point;
+        const GeoVertex* v = out;
+        if (i < clipstart && nverts == sides)
+        {
+            v = &CurVertexRAM[reused[i]];
+            poly->Offset[i] = reused[i] - NumVertices;
+            point = (u32)v->X | (u32)v->Y << 16;
+        }
+        else
+        {
+            poly->Offset[i] = out - &CurVertexRAM[NumVertices];
+            point = FinishVertex(out++, final[i], &CurScreen);
+        }
+        const u32 w = v->W;
+        if (i) spread |= point ^ first;
+        else first = point;
+        if (point >> 16 < top >> 16) top = point;
+        if (point > bottom) bottom = point;
+        if (w < least) least = w;
+        if (w > most) most = w;
+        if (v->Z > depth) depth = v->Z;
+    }
+    const u32 ytop = top >> 16, ybot = bottom >> 16;
+
+    // zero-dot W check:
+    // * if the polygon's vertices all have the same screen coordinates, it is considered to be zero-dot
+    // * if all the vertices have a W greater than the threshold defined in register 0x04000610,
+    //   the polygon is rejected, unless bit13 in the polygon attributes is set
+    if (__builtin_expect(!spread, 0) && !(CurPolygonAttr & (1<<13)) && least > ZeroDotWLimit) return;
+
+    // build the actual polygon
+    const u32 texfmt = (TexParam >> 26) & 0x7, polyalpha = (CurPolygonAttr >> 16) & 0x1F;
+    u32 flags = (wbuffer ? GeoPolygon::WBuffer : 0) | (facingview ? GeoPolygon::FacingView : 0);
+    if ((texfmt == 1 || texfmt == 6) || (polyalpha > 0 && polyalpha < 31)) flags |= GeoPolygon::Translucent;
+    else NumOpaquePolygons++;
+    if ((CurPolygonAttr & 0x30) == 0x30)
+        flags |= (CurPolygonAttr & 0x3F000000) ? GeoPolygon::Shadow : GeoPolygon::ShadowMask;
+    if (least == 0 || ybot > 192) flags |= GeoPolygon::Degenerate;
+    else if (wbuffer)
+    {
+        Summary.NearW = std::min(Summary.NearW, least);
+        depth = most;
+    }
+    if (CurPolygonAttr & 0x8000) Summary.FoggyDepth = std::max(Summary.FoggyDepth, depth);
+    Summary.Kinds |= flags;
+    Summary.Modes |= 1 << (CurPolygonAttr >> 4 & 3);
+
+    const u32 key = ybot << 8 | ytop | (flags & GeoPolygon::Translucent ? 0x10000 : 0);
+    PolygonKeys[(CurRAMBank ? 2048 : 0) + NumPolygons] = key << 11 | NumPolygons;
+    poly->Attr = CurPolygonAttr;
+    poly->TexParam = TexParam;
+    poly->TexPalette = TexPalette;
+    poly->SortKey = key;
+    poly->NumVertices = nverts;
+    poly->Type = polytype;
+    poly->Flags = flags;
+    poly->Base = NumVertices;
+    NumVertices = out - CurVertexRAM;
+    NumPolygons++;
+
+    if (PolygonMode >= 2) LastStripPolygon = poly;
+}
+
+// The vertex buffer holds a whole triangle or quad.
+void GPU3D::CompletePrimitive() noexcept
+{
+    Vertex** const v = TempVertices;
+    const u32 o0 = v[0]->Outside, o1 = v[1]->Outside, o2 = v[2]->Outside;
+    u32 all = o0 & o1 & o2, any = o0 | o1 | o2;
+    if (PolygonMode & 1)
+    {
+        all &= v[3]->Outside;
+        any |= v[3]->Outside;
+    }
+    switch (PolygonMode)
+    {
+    case 0: // triangle
+    case 1: // quad
+        VertexNumInPoly = 0;
+        if (!all) SubmitPolygon(v, any);
+        break;
+
+    case 2: // triangle strip
+        {
+            VertexNumInPoly = 2;
+            Vertex* const first = v[0];
+            if (all) LastStripPolygon = nullptr;
+            else if (NumConsecutivePolygons & 1)
+            {
+                Vertex* const order[3] = {v[1], first, v[2]};
+                SubmitPolygon(order, any);
+            }
+            else SubmitPolygon(v, any);
+            v[0] = v[1];
+            v[1] = v[2];
+            v[2] = first;
+        }
+        break;
+
+    case 3: // quad strip
+        {
+            VertexNumInPoly = 2;
+            Vertex* const order[4] = {v[0], v[1], v[3], v[2]};
+            if (all) LastStripPolygon = nullptr;
+            else SubmitPolygon(order, any);
+            v[0] = order[3];
+            v[1] = order[2];
+            v[2] = order[0];
+            v[3] = order[1];
+        }
+        break;
+    }
+    NumConsecutivePolygons++;
+}
+
+void GPU3D::LatchAttributes() noexcept
+{
+    // this probably shouldn't be.
+    // the way color is handled during clipping needs investigation. TODO
+    for (u32 i = 0; i < 3; i++)
+        Latch.Color[i] = (VertexColor[i] << 12) + 0xFFF;
+    Latch.TexCoords[0] = TexCoords[0];
+    Latch.TexCoords[1] = TexCoords[1];
+}
+
+#if defined(__arm__) && !defined(__thumb__)
+// Multiplies the position with the four rows of the clip matrix, compares
+// the result with the planes of the view volume and adds the attributes
+// that follow the matrix. xy holds x in the low half, only the low half of
+// z counts.
+extern "C" __attribute__((naked, noinline)) void ProjectVertex(Vertex*, const s32* rows, u32 xy, u32 z) noexcept
+{
+    asm("push {r4-r9, lr}\n"
+        "ldmia r1!, {r4-r7}\n"
+        "smlawb r7, r4, r2, r7\n"
+        "smlawt r7, r5, r2, r7\n"
+        "smlawb r7, r6, r3, r7\n"
+        "ldmia r1!, {r4-r6, r8}\n"
+        "smlawb r8, r4, r2, r8\n"
+        "smlawt r8, r5, r2, r8\n"
+        "smlawb r8, r6, r3, r8\n"
+        "ldmia r1!, {r4-r6, r9}\n"
+        "smlawb r9, r4, r2, r9\n"
+        "smlawt r9, r5, r2, r9\n"
+        "smlawb r9, r6, r3, r9\n"
+        "ldmia r1!, {r4-r6, r12}\n"
+        "smlawb r12, r4, r2, r12\n"
+        "smlawt r12, r5, r2, r12\n"
+        "smlawb r12, r6, r3, r12\n"
+        "mov r2, #0\n"
+        "ldmia r1, {r3-r6}\n"
+        "rsb lr, r12, #0\n"
+        "cmp r7, r12\n"
+        "orrgt r2, r2, #0x100\n"
+        "cmp r7, lr\n"
+        "orrlt r2, r2, #0x200\n"
+        "cmp r8, r12\n"
+        "orrgt r2, r2, #0x400\n"
+        "cmp r8, lr\n"
+        "orrlt r2, r2, #0x800\n"
+        "cmp r9, r12\n"
+        "orrgt r2, r2, #0x1000\n"
+        "cmp r9, lr\n"
+        "orrlt r2, r2, #0x2000\n"
+        "stmia r0!, {r7-r9, r12}\n"
+        "strh r2, [r0, #16]\n"
+        "stmia r0, {r3-r6}\n"
+        "pop {r4-r9, pc}");
+}
+static_assert(offsetof(Vertex, Color) == 16 && offsetof(Vertex, Clipped) == 32 && offsetof(Vertex, Outside) == 33);
+#define PROJECT_VERTEX 1
+#endif
+
+void GPU3D::SubmitVertex() noexcept
+{
+    SubmitVertex((u16)CurVertex[0] | (u32)CurVertex[1] << 16, CurVertex[2]);
+}
+
+__attribute__((noinline)) void GPU3D::ProjectSlowly(Vertex* v, u32 xy, u32 vz) noexcept
+{
+    UpdateClipMatrix();
+#ifdef PROJECT_VERTEX
+    static_assert(offsetof(GPU3D, Latch) == offsetof(GPU3D, ClipRows) + sizeof(ClipRows));
+    if (ClipRowsValid) ProjectVertex(v, ClipRows[0], xy, vz);
+    else
+#endif
+    {
+        const auto row = [=](const s32* m) {
+            return (s32)(((s64)(s16)xy * m[0] + (s64)((s32)xy >> 16) * m[4] + (s64)(s16)vz * m[8]) >> 12) + m[12];
+        };
+        const s32 x = row(ClipMatrix), y = row(ClipMatrix + 1), z = row(ClipMatrix + 2), w = row(ClipMatrix + 3);
+        v->Position[0] = x;
+        v->Position[1] = y;
+        v->Position[2] = z;
+        v->Position[3] = w;
+        v->Outside = (x > w) | (x < -w) << 1 | (y > w) << 2 | (y < -w) << 3 | (z > w) << 4 | (z < -w) << 5;
+        v->Clipped = false;
+        memcpy(v->Color, &Latch, sizeof(Latch));
+        static_assert(offsetof(Vertex, TexCoords) == offsetof(Vertex, Color) + sizeof(Vertex::Color));
+    }
+    if (TexGenVertex)
+    {
+        const s32 vx = (s16)xy, vy = (s32)xy >> 16;
+        vz = (s16)vz;
+        v->TexCoords[0] = (((s64)vx*TexMatrix[0] + (s64)vy*TexMatrix[4] + (s64)(s32)vz*TexMatrix[8]) >> 24) + RawTexCoords[0];
+        v->TexCoords[1] = (((s64)vx*TexMatrix[1] + (s64)vy*TexMatrix[5] + (s64)(s32)vz*TexMatrix[9]) >> 24) + RawTexCoords[1];
+    }
+}
+
+// xy holds two coordinates, the upper half of vz is ignored
+__attribute__((always_inline)) inline void GPU3D::SubmitVertex(u32 xy, u32 vz) noexcept
+{
+    const u32 n = VertexNumInPoly;
+    Vertex* const v = TempVertices[n];
+#ifdef PROJECT_VERTEX
+    if (__builtin_expect(!VertexSlow, 1)) ProjectVertex(v, ClipRows[0], xy, vz);
+    else
+#endif
+        ProjectSlowly(v, xy, vz);
+    VertexNumInPoly = n + 1;
+    if (n >= 2 + (PolygonMode & 1)) CompletePrimitive();
+}
+#else
 void GPU3D::SubmitPolygon() noexcept
 {
     Vertex clippedvertices[10];
@@ -1116,8 +1830,8 @@ void GPU3D::SubmitPolygon() noexcept
             }
 
             den <<= 1;
-            posX = ((posX * Viewport[4]) / den) + Viewport[0];
-            posY = ((posY * Viewport[5]) / den) + Viewport[3];
+            posX = Quotient32(posX * Viewport[4], den) + Viewport[0];
+            posY = Quotient32(posY * Viewport[5], den) + Viewport[3];
         }
 
         vtx->FinalPosition[0] = posX & 0x1FF;
@@ -1127,8 +1841,9 @@ void GPU3D::SubmitPolygon() noexcept
         // to consider: only do this when using the GL renderer? apply the aforementioned quirk to this?
         if (w != 0)
         {
-            posX = ((((s64)(vtx->Position[0] + w) * Viewport[4]) << 4) / (((s64)w) << 1)) + (Viewport[0] << 4);
-            posY = ((((s64)(-vtx->Position[1] + w) * Viewport[5]) << 4) / (((s64)w) << 1)) + (Viewport[3] << 4);
+            // W has 24 bits here, so 2W is a positive s32 divisor.
+            posX = Quotient(((s64)(vtx->Position[0] + w) * Viewport[4]) << 4, s32(w << 1)) + (Viewport[0] << 4);
+            posY = Quotient(((s64)(-vtx->Position[1] + w) * Viewport[5]) << 4, s32(w << 1)) + (Viewport[3] << 4);
 
             vtx->HiresPosition[0] = posX & 0x1FFF;
             vtx->HiresPosition[1] = posY & 0xFFF;
@@ -1319,7 +2034,7 @@ void GPU3D::SubmitPolygon() noexcept
         if (FlushAttributes & 0x2)
             z = wshifted;
         else if (vtx->Position[3])
-            z = ((((s64)vtx->Position[2] * 0x4000) / vtx->Position[3]) + 0x3FFF) * 0x200;
+            z = ((Quotient((s64)vtx->Position[2] * 0x4000, vtx->Position[3])) + 0x3FFF) * 0x200;
         else
             z = 0x7FFE00;
 
@@ -1434,7 +2149,102 @@ void GPU3D::SubmitVertex() noexcept
     VertexPipeline = 7;
     AddCycles(3);
 }
+#endif
 
+#ifdef MELONDS_NDS_ONLY
+void GPU3D::PrepareLights() noexcept
+{
+    LightsDirty = false;
+    LightVectorsDirty = true;
+    Lights.Shiny = false;
+    Lights.Count = 0;
+    for (u32 k = 0; k < 3; k++) Lights.Base[k] = MatEmission[k] << 14;
+    for (u32 i = 0; i < 4; i++)
+    {
+        if (!(CurPolygonAttr & (1<<i))) continue;
+        auto& on = Lights.On[Lights.Count++];
+        for (u32 k = 0; k < 3; k++)
+        {
+            on.Diffuse[k] = MatDiffuse[k] * LightColor[i][k];
+            on.Specular[k] = MatSpecular[k] * LightColor[i][k];
+            Lights.Base[k] += (MatAmbient[k] << 9) * LightColor[i][k];
+            if (on.Specular[k]) Lights.Shiny = true;
+        }
+        on.Recip = SpecRecip[i];
+        on.Index = i;
+    }
+}
+
+// Brings the lights into the space of the normals, which saves the product
+// of each normal with the matrix.
+void GPU3D::PrepareLightVectors() noexcept
+{
+    if (LightsDirty) PrepareLights();
+    LightVectorsDirty = false;
+    for (u32 n = 0; n < Lights.Count; n++)
+    {
+        auto& on = Lights.On[n];
+        const s32 x = LightDirection[on.Index][0], y = LightDirection[on.Index][1], z = LightDirection[on.Index][2];
+        for (u32 k = 0; k < 3; k++)
+        {
+            const s32* const m = VecMatrix + k * 4;
+            on.Vector[k] = (m[0] * x + m[1] * y + m[2] * z + 0x800) >> 12;
+        }
+    }
+}
+
+// The color of the next vertices for a normal, three signed numbers of 10
+// bits. See CalculateLighting for the details.
+void GPU3D::Light(u32 normal) noexcept
+{
+    if (__builtin_expect(LightVectorsDirty, 0)) PrepareLightVectors();
+    const s32 x = (s32)(normal << 22) >> 22, y = (s32)(normal << 12) >> 22, z = (s32)(normal << 2) >> 22;
+    if (__builtin_expect((TexParam >> 30) == 2, 0))
+    {
+        Latch.TexCoords[0] = RawTexCoords[0] + (((s64)x*TexMatrix[0] + (s64)y*TexMatrix[4] + (s64)z*TexMatrix[8]) >> 21);
+        Latch.TexCoords[1] = RawTexCoords[1] + (((s64)x*TexMatrix[1] + (s64)y*TexMatrix[5] + (s64)z*TexMatrix[9]) >> 21);
+    }
+    s32 r = Lights.Base[0], g = Lights.Base[1], b = Lights.Base[2];
+    const bool shiny = Lights.Shiny;
+    const auto* on = Lights.On;
+    for (u32 left = Lights.Count; left; left--, on++)
+    {
+        s32 dot = (on->Vector[0] * x + on->Vector[1] * y + on->Vector[2] * z) >> 9;
+        s32 level = 0;
+        if (dot > 0)
+        {
+            if (__builtin_expect(dot < 0x400, 1))
+            {
+                r += on->Diffuse[0] * dot;
+                g += on->Diffuse[1] * dot;
+                b += on->Diffuse[2] * dot;
+            }
+            else
+            {
+                const s32 wrapped = (dot << 21) >> 21;
+                r += (on->Diffuse[0] * wrapped) & 0xFFFFF;
+                g += (on->Diffuse[1] * wrapped) & 0xFFFFF;
+                b += (on->Diffuse[2] * wrapped) & 0xFFFFF;
+            }
+            if (!shiny) continue;
+            const s32 nz = (x * VecMatrix[2] + y * VecMatrix[6] + z * VecMatrix[10]) >> 12;
+            dot = ((dot + nz) << 21) >> 21;
+            dot = ((dot * dot) >> 10) & 0x3FF;
+            level = ((dot * on->Recip) >> 8) - (1<<9);
+            level = level < 0 ? 0 : std::clamp((level << 18) >> 18, 0, 0x1FF);
+        }
+        else if (!shiny) continue;
+        if (UseShininessTable) level = ShininessTable[level >> 2] << 1;
+        r += on->Specular[0] * level;
+        g += on->Specular[1] * level;
+        b += on->Specular[2] * level;
+    }
+    const auto color = [](u32 sum) { return (s32)std::min(sum | 0x3FFF, (32u << 14) - 1) >> 2 | 0xFFF; };
+    Latch.Color[0] = color(r);
+    Latch.Color[1] = color(g);
+    Latch.Color[2] = color(b);
+}
+#else
 void GPU3D::CalculateLighting() noexcept
 {
     if ((TexParam >> 30) == 2)
@@ -1527,6 +2337,7 @@ void GPU3D::CalculateLighting() noexcept
     NormalPipeline = 7;
     AddCycles(c);
 }
+#endif
 
 
 void GPU3D::BoxTest(const u32* params) noexcept
@@ -1570,6 +2381,22 @@ void GPU3D::BoxTest(const u32* params) noexcept
         cube[i].Position[2] = ((s64)x*ClipMatrix[2] + (s64)y*ClipMatrix[6] + (s64)z*ClipMatrix[10] + (s64)0x1000*ClipMatrix[14]) >> 12;
         cube[i].Position[3] = ((s64)x*ClipMatrix[3] + (s64)y*ClipMatrix[7] + (s64)z*ClipMatrix[11] + (s64)0x1000*ClipMatrix[15]) >> 12;
     }
+
+#ifdef MELONDS_NDS_ONLY
+    // Most boxes have a corner inside or lie completely beyond one plane
+    u32 all = ~0u;
+    for (int i = 0; i < 8; i++)
+    {
+        const u32 outside = PlanesCrossed(cube[i].Position);
+        if (!outside)
+        {
+            GXStat |= (1<<1);
+            return;
+        }
+        all &= outside;
+    }
+    if (all) return;
+#endif
 
     // front face (-Z)
     face[0] = cube[0]; face[1] = cube[1]; face[2] = cube[2]; face[3] = cube[3];
@@ -1662,6 +2489,7 @@ void GPU3D::VecTest(u32 param) noexcept
 
 
 
+#ifndef MELONDS_NDS_ONLY
 void GPU3D::CmdFIFOWrite(const CmdFIFOEntry& entry) noexcept
 {
     if (CmdFIFO.IsEmpty() && !CmdPIPE.IsFull())
@@ -1730,10 +2558,18 @@ GPU3D::CmdFIFOEntry GPU3D::CmdFIFORead() noexcept
 
     return ret;
 }
+#endif
 
+#ifdef MELONDS_NDS_ONLY
+void GPU3D::Execute(u32 cmd, const u32* params) noexcept
+{
+    struct { u32 Command, Param; } const entry = {cmd, params[0]};
+    const u32* const ExecParams = params;
+#else
 void GPU3D::ExecuteCommand() noexcept
 {
     CmdFIFOEntry entry = CmdFIFORead();
+#endif
 
     //printf("FIFO: processing %02X %08X. Levels: FIFO=%d, PIPE=%d\n", entry.Command, entry.Param, CmdFIFO->Level(), CmdPIPE->Level());
 
@@ -1757,7 +2593,9 @@ void GPU3D::ExecuteCommand() noexcept
 
         case 0x11: // push matrix
             VertexPipelineCmdDelayed4();
+#ifndef MELONDS_NDS_ONLY
             NumPushPopCommands--;
+#endif
             if (MatrixMode == 0)
             {
                 if (ProjMatrixStackPointer > 0) GXStat |= (1<<15);
@@ -1788,7 +2626,9 @@ void GPU3D::ExecuteCommand() noexcept
 
         case 0x12: // pop matrix
             VertexPipelineCmdDelayed4();
+#ifndef MELONDS_NDS_ONLY
             NumPushPopCommands--;
+#endif
             if (MatrixMode == 0)
             {
                 if (ProjMatrixStackPointer == 0) GXStat |= (1<<15);
@@ -1796,7 +2636,7 @@ void GPU3D::ExecuteCommand() noexcept
                 ProjMatrixStackPointer--;
                 ProjMatrixStackPointer &= 0x1;
                 memcpy(ProjMatrix, ProjMatrixStack, 16*4);
-                ClipMatrixDirty = true;
+                DirtyClipMatrix();
                 AddCycles(35);
             }
             else if (MatrixMode == 3)
@@ -1818,7 +2658,7 @@ void GPU3D::ExecuteCommand() noexcept
 
                 memcpy(PosMatrix, PosMatrixStack[PosMatrixStackPointer & 0x1F], 16*4);
                 memcpy(VecMatrix, VecMatrixStack[PosMatrixStackPointer & 0x1F], 16*4);
-                ClipMatrixDirty = true;
+                DirtyClipMatrix();
                 AddCycles(35);
             }
             break;
@@ -1849,7 +2689,7 @@ void GPU3D::ExecuteCommand() noexcept
             if (MatrixMode == 0)
             {
                 memcpy(ProjMatrix, ProjMatrixStack, 16*4);
-                ClipMatrixDirty = true;
+                DirtyClipMatrix();
                 AddCycles(35);
             }
             else if (MatrixMode == 3)
@@ -1864,7 +2704,7 @@ void GPU3D::ExecuteCommand() noexcept
 
                 memcpy(PosMatrix, PosMatrixStack[addr], 16*4);
                 memcpy(VecMatrix, VecMatrixStack[addr], 16*4);
-                ClipMatrixDirty = true;
+                DirtyClipMatrix();
                 AddCycles(35);
             }
             break;
@@ -1874,7 +2714,7 @@ void GPU3D::ExecuteCommand() noexcept
             if (MatrixMode == 0)
             {
                 MatrixLoadIdentity(ProjMatrix);
-                ClipMatrixDirty = true;
+                DirtyClipMatrix();
                 AddCycles(18);
             }
             else if (MatrixMode == 3)
@@ -1884,7 +2724,7 @@ void GPU3D::ExecuteCommand() noexcept
                 MatrixLoadIdentity(PosMatrix);
                 if (MatrixMode == 2)
                     MatrixLoadIdentity(VecMatrix);
-                ClipMatrixDirty = true;
+                DirtyClipMatrix();
                 AddCycles(18);
             }
             break;
@@ -1896,6 +2736,9 @@ void GPU3D::ExecuteCommand() noexcept
                 u32 r = c & 0x1F;
                 u32 g = (c >> 5) & 0x1F;
                 u32 b = (c >> 10) & 0x1F;
+#ifdef MELONDS_NDS_ONLY
+                SetLatchColor(c);
+#endif
                 VertexColor[0] = r;
                 VertexColor[1] = g;
                 VertexColor[2] = b;
@@ -1904,11 +2747,16 @@ void GPU3D::ExecuteCommand() noexcept
 
         case 0x21: // normal
             VertexPipelineCmdDelayed4();
+#ifdef MELONDS_NDS_ONLY
+            Light(entry.Param);
+            break;
+#else
             Normal[0] = (s16)((entry.Param & 0x000003FF) << 6) >> 6;
             Normal[1] = (s16)((entry.Param & 0x000FFC00) >> 4) >> 6;
             Normal[2] = (s16)((entry.Param & 0x3FF00000) >> 14) >> 6;
             CalculateLighting();
             break;
+#endif
 
         case 0x22: // texcoord
             VertexPipelineCmdDelayed4();
@@ -1924,6 +2772,9 @@ void GPU3D::ExecuteCommand() noexcept
                 TexCoords[0] = RawTexCoords[0];
                 TexCoords[1] = RawTexCoords[1];
             }
+#ifdef MELONDS_NDS_ONLY
+            memcpy(Latch.TexCoords, TexCoords, sizeof(TexCoords));
+#endif
             break;
 
         case 0x24: // 10-bit vertex
@@ -1971,6 +2822,10 @@ void GPU3D::ExecuteCommand() noexcept
         case 0x2A: // texture param
             VertexPipelineCmdDelayed8();
             TexParam = entry.Param;
+#ifdef MELONDS_NDS_ONLY
+            TexGenVertex = (TexParam >> 30) == 3;
+            VertexSlow = ClipMatrixDirty || !ClipRowsValid || TexGenVertex;
+#endif
             break;
 
         case 0x2B: // texture palette
@@ -1991,7 +2846,13 @@ void GPU3D::ExecuteCommand() noexcept
                 VertexColor[0] = MatDiffuse[0];
                 VertexColor[1] = MatDiffuse[1];
                 VertexColor[2] = MatDiffuse[2];
+#ifdef MELONDS_NDS_ONLY
+                SetLatchColor(entry.Param);
+#endif
             }
+#ifdef MELONDS_NDS_ONLY
+            LightsDirty = LightVectorsDirty = true;
+#endif
             AddCycles(3);
             break;
 
@@ -2004,6 +2865,9 @@ void GPU3D::ExecuteCommand() noexcept
             MatEmission[1] = (entry.Param >> 21) & 0x1F;
             MatEmission[2] = (entry.Param >> 26) & 0x1F;
             UseShininessTable = (entry.Param & 0x8000) != 0;
+#ifdef MELONDS_NDS_ONLY
+            LightsDirty = LightVectorsDirty = true;
+#endif
             AddCycles(3);
             break;
 
@@ -2025,6 +2889,9 @@ void GPU3D::ExecuteCommand() noexcept
                 if (den == 0) SpecRecip[l] = 0;
                 else SpecRecip[l] = (1<<18) / den;
             }
+#ifdef MELONDS_NDS_ONLY
+            LightsDirty = LightVectorsDirty = true;
+#endif
             AddCycles(5);
             break;
 
@@ -2036,6 +2903,9 @@ void GPU3D::ExecuteCommand() noexcept
                 LightColor[l][1] = (entry.Param >> 5) & 0x1F;
                 LightColor[l][2] = (entry.Param >> 10) & 0x1F;
             }
+#ifdef MELONDS_NDS_ONLY
+            LightsDirty = LightVectorsDirty = true;
+#endif
             AddCycles(1);
             break;
 
@@ -2048,6 +2918,9 @@ void GPU3D::ExecuteCommand() noexcept
             VertexNumInPoly = 0;
             NumConsecutivePolygons = 0;
             LastStripPolygon = NULL;
+#ifdef MELONDS_NDS_ONLY
+            if ((CurPolygonAttr ^ PolygonAttr) & 0xF) LightsDirty = LightVectorsDirty = true;
+#endif
             CurPolygonAttr = PolygonAttr;
             break;
 
@@ -2063,6 +2936,10 @@ void GPU3D::ExecuteCommand() noexcept
             VertexPipelineCmdDelayed4();
             FlushRequest = 1;
             FlushAttributes = entry.Param & 0x3;
+#ifdef MELONDS_NDS_ONLY
+            GXStat |= (1<<27);
+            ScreenDirty = true;
+#else
             CycleCount = 325;
             // probably safe to just reset all pipelines
             // but needs checked
@@ -2071,10 +2948,14 @@ void GPU3D::ExecuteCommand() noexcept
             PolygonPipeline = 0;
             VertexSlotCounter = 0;
             VertexSlotsFree = 1;
+#endif
             break;
 
         case 0x60: // viewport x1,y1,x2,y2
             VertexPipelineCmdDelayed8();
+#ifdef MELONDS_NDS_ONLY
+            ScreenDirty = true;
+#endif
             // note: viewport Y coordinates are upside-down
             Viewport[0] = entry.Param & 0xFF;                             // x0
             Viewport[1] = (191 - ((entry.Param >> 8) & 0xFF)) & 0xFF;     // y0
@@ -2086,7 +2967,9 @@ void GPU3D::ExecuteCommand() noexcept
 
         case 0x72: // vec test
             VertexPipelineCmdDelayed6();
+#ifndef MELONDS_NDS_ONLY
             NumTestCommands--;
+#endif
             VecTest(entry.Param);
             break;
 
@@ -2098,6 +2981,7 @@ void GPU3D::ExecuteCommand() noexcept
     }
     else
     {
+#ifndef MELONDS_NDS_ONLY
         ExecParams[ExecParamCount] = entry.Param;
         ExecParamCount++;
 
@@ -2117,16 +3001,21 @@ void GPU3D::ExecuteCommand() noexcept
             }
         }
         else
+#endif
         {
             AddCycles(1);
 
+#ifndef MELONDS_NDS_ONLY
             if (ExecParamCount >= paramsRequiredCount)
+#endif
             {
                 /*printf("[GXS:%08X] 0x%02X,  ", GXStat, entry.Command);
                 for (int k = 0; k < ExecParamCount; k++) printf("0x%08X, ", ExecParams[k]);
                 printf("\n");*/
 
+#ifndef MELONDS_NDS_ONLY
                 ExecParamCount = 0;
+#endif
 
                 switch (entry.Command)
                 {
@@ -2134,7 +3023,7 @@ void GPU3D::ExecuteCommand() noexcept
                     if (MatrixMode == 0)
                     {
                         MatrixLoad4x4(ProjMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(18);
                     }
                     else if (MatrixMode == 3)
@@ -2147,7 +3036,7 @@ void GPU3D::ExecuteCommand() noexcept
                         MatrixLoad4x4(PosMatrix, (s32*)ExecParams);
                         if (MatrixMode == 2)
                             MatrixLoad4x4(VecMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(18);
                     }
                     break;
@@ -2156,7 +3045,7 @@ void GPU3D::ExecuteCommand() noexcept
                     if (MatrixMode == 0)
                     {
                         MatrixLoad4x3(ProjMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(18);
                     }
                     else if (MatrixMode == 3)
@@ -2169,7 +3058,7 @@ void GPU3D::ExecuteCommand() noexcept
                         MatrixLoad4x3(PosMatrix, (s32*)ExecParams);
                         if (MatrixMode == 2)
                             MatrixLoad4x3(VecMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(18);
                     }
                     break;
@@ -2178,7 +3067,7 @@ void GPU3D::ExecuteCommand() noexcept
                     if (MatrixMode == 0)
                     {
                         MatrixMult4x4(ProjMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(35 - 16);
                     }
                     else if (MatrixMode == 3)
@@ -2195,7 +3084,7 @@ void GPU3D::ExecuteCommand() noexcept
                             AddCycles(35 + 30 - 16);
                         }
                         else AddCycles(35 - 16);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                     }
                     break;
 
@@ -2203,7 +3092,7 @@ void GPU3D::ExecuteCommand() noexcept
                     if (MatrixMode == 0)
                     {
                         MatrixMult4x3(ProjMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(35 - 12);
                     }
                     else if (MatrixMode == 3)
@@ -2220,7 +3109,7 @@ void GPU3D::ExecuteCommand() noexcept
                             AddCycles(35 + 30 - 12);
                         }
                         else AddCycles(35 - 12);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                     }
                     break;
 
@@ -2228,7 +3117,7 @@ void GPU3D::ExecuteCommand() noexcept
                     if (MatrixMode == 0)
                     {
                         MatrixMult3x3(ProjMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(35 - 9);
                     }
                     else if (MatrixMode == 3)
@@ -2245,7 +3134,7 @@ void GPU3D::ExecuteCommand() noexcept
                             AddCycles(35 + 30 - 9);
                         }
                         else AddCycles(35 - 9);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                     }
                     break;
 
@@ -2253,7 +3142,7 @@ void GPU3D::ExecuteCommand() noexcept
                     if (MatrixMode == 0)
                     {
                         MatrixScale(ProjMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(35 - 3);
                     }
                     else if (MatrixMode == 3)
@@ -2264,7 +3153,7 @@ void GPU3D::ExecuteCommand() noexcept
                     else
                     {
                         MatrixScale(PosMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(35 - 3);
                     }
                     break;
@@ -2273,7 +3162,7 @@ void GPU3D::ExecuteCommand() noexcept
                     if (MatrixMode == 0)
                     {
                         MatrixTranslate(ProjMatrix, (s32*)ExecParams);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                         AddCycles(35 - 3);
                     }
                     else if (MatrixMode == 3)
@@ -2290,7 +3179,7 @@ void GPU3D::ExecuteCommand() noexcept
                             AddCycles(35 + 30 - 3);
                         }
                         else AddCycles(35 - 3);
-                        ClipMatrixDirty = true;
+                        DirtyClipMatrix();
                     }
                     break;
 
@@ -2315,7 +3204,9 @@ void GPU3D::ExecuteCommand() noexcept
                     break;
 
                 case 0x71: // pos test
+#ifndef MELONDS_NDS_ONLY
                     NumTestCommands -= 2;
+#endif
                     CurVertex[0] = ExecParams[0] & 0xFFFF;
                     CurVertex[1] = ExecParams[0] >> 16;
                     CurVertex[2] = ExecParams[1] & 0xFFFF;
@@ -2323,7 +3214,9 @@ void GPU3D::ExecuteCommand() noexcept
                     break;
 
                 case 0x70: // box test
+#ifndef MELONDS_NDS_ONLY
                     NumTestCommands -= 3;
+#endif
                     BoxTest(ExecParams);
                     break;
 
@@ -2335,6 +3228,431 @@ void GPU3D::ExecuteCommand() noexcept
     }
 }
 
+#ifdef MELONDS_NDS_ONLY
+void GPU3D::Accept(u32 cmd, u32 param) noexcept
+{
+    CurList = nullptr;
+    const u32 total = CmdNumParams[cmd];
+    if (total <= 1)
+    {
+        Execute(cmd, &param);
+        return;
+    }
+    ExecParams[ExecParamCount++] = param;
+    if (ExecParamCount >= total)
+    {
+        ExecParamCount = 0;
+        Execute(cmd, ExecParams);
+    }
+}
+
+void GPU3D::Enqueue(u32 cmd, u32 param) noexcept
+{
+    CmdFIFOEntry entry;
+    entry._contents = 0;
+    entry.Param = param;
+    entry.Command = cmd;
+
+    if (!CmdFIFO.IsFull() && CmdStallQueue.IsEmpty())
+        CmdFIFO.Write(entry);
+    else
+    {
+        if (!CmdStallQueue.IsFull() && CmdOverflow.empty())
+            CmdStallQueue.Write(entry);
+        else
+            CmdOverflow.push_back(entry);
+        NDS.GXFIFOStall();
+    }
+
+    if (cmd == 0x11 || cmd == 0x12)
+        GXStat |= (1<<14); // push/pop matrix
+    else if (cmd - 0x70 < 3)
+        GXStat |= (1<<0); // box/pos/vec test
+}
+
+void GPU3D::Command(u32 cmd, u32 param) noexcept
+{
+    if (__builtin_expect(FlushRequest, 0))
+        Enqueue(cmd, param);
+    else
+        Accept(cmd, param);
+}
+
+// The swap has taken place: catch up with the commands that waited for it.
+void GPU3D::Drain() noexcept
+{
+    while (!FlushRequest)
+    {
+        CmdFIFOEntry entry;
+        if (!CmdPIPE.IsEmpty()) entry = CmdPIPE.Read(); // only in old savestates
+        else if (!CmdFIFO.IsEmpty()) entry = CmdFIFO.Read();
+        else if (!CmdStallQueue.IsEmpty()) entry = CmdStallQueue.Read();
+        else if (!CmdOverflow.empty())
+        {
+            // Nothing is left in front of it
+            std::vector<CmdFIFOEntry> rest;
+            rest.swap(CmdOverflow);
+            for (const CmdFIFOEntry& e : rest)
+                Command(e.Command, e.Param);
+            break;
+        }
+        else break;
+        Accept(entry.Command, entry.Param);
+    }
+
+    while (!CmdFIFO.IsFull() && !CmdStallQueue.IsEmpty())
+        CmdFIFO.Write(CmdStallQueue.Read());
+    if (CmdStallQueue.IsEmpty())
+        NDS.GXFIFOUnstall();
+    if (!FlushRequest)
+        GXStat &= ~((1<<27) | (1<<14) | (1<<0));
+
+    CheckFIFODMA();
+    CheckFIFOIRQ();
+}
+
+// What a list of vertices leaves behind when none of its polygons is visible
+struct GPU3D::DisplayList
+{
+    const u32* Words;
+    u32 First; // words of the first transfer
+    u32 Count, Sum;
+    s16 Low[3], High[3]; // bounds of the vertices
+    u32 Begin, Color, Normal, TexCoord, XY;
+    s16 Z;
+    u8 Colored, Lit, Textured; // commands seen, the later one of the first two is 2
+    bool Closed; // self-contained
+    bool Known;  // the fields above are valid
+    u8 Misses;
+};
+static constexpr u32 ListBits = 10;
+
+static u32 Checksum(const u32* p, u32 count)
+{
+    u32 a = count, b = 0;
+    for (; count >= 4; count -= 4, p += 4)
+    {
+        const u32 w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3];
+        a = (a << 5 | a >> 27) + w0;
+        b += w1 ^ a;
+        a = (a << 5 | a >> 27) + w2;
+        b += w3 ^ a;
+    }
+    while (count--)
+    {
+        a = (a << 5 | a >> 27) + *p++;
+        b += a;
+    }
+    return a ^ (b << 1 | b >> 31);
+}
+
+static bool AnalyzeList(auto& list) noexcept
+{
+        const u32* const words = list.Words;
+        const u32 count = list.Count;
+        s32 low[3] = {0x7FFF, 0x7FFF, 0x7FFF}, high[3] = {-0x8000, -0x8000, -0x8000};
+        s16 pos[3] {};
+        bool begun = false, ended = false, located = false;
+        const u32* p = words;
+        const u32* const end = words + count;
+        while (p < end)
+        {
+            u32 packed = *p++;
+            for (; packed; packed >>= 8)
+            {
+                const u32 cmd = packed & 0xFF;
+                if (!cmd) continue;
+                const u32* const q = p;
+                p += CmdNumParams[cmd];
+                if (p > end) return false;
+                bool vertex = true;
+                switch (cmd)
+                {
+                case 0x20: list.Color = *q; list.Colored = 2; if (list.Lit) list.Lit = 1; vertex = false; break;
+                case 0x21: list.Normal = *q; list.Lit = 2; if (list.Colored) list.Colored = 1; vertex = false; break;
+                case 0x22: list.TexCoord = *q; list.Textured = 1; vertex = false; break;
+                case 0x23: pos[0] = q[0]; pos[1] = q[0] >> 16; pos[2] = q[1]; located = true; break;
+                case 0x24: pos[0] = q[0] << 6; pos[1] = (q[0] >> 4) & 0xFFC0; pos[2] = (q[0] >> 14) & 0xFFC0; located = true; break;
+                case 0x25: pos[0] = q[0]; pos[1] = q[0] >> 16; break;
+                case 0x26: pos[0] = q[0]; pos[2] = q[0] >> 16; break;
+                case 0x27: pos[1] = q[0]; pos[2] = q[0] >> 16; break;
+                case 0x28:
+                    pos[0] += (s32)(q[0] << 22) >> 22;
+                    pos[1] += (s32)(q[0] << 12) >> 22;
+                    pos[2] += (s32)(q[0] << 2) >> 22;
+                    break;
+                case 0x40: list.Begin = *q; begun = true; ended = false; vertex = false; break;
+                case 0x41: ended = true; vertex = false; break;
+                default: return false; // depends on more than the vertices
+                }
+                if (!vertex) continue;
+                if (!begun || !located) return false;
+                for (u32 i = 0; i < 3; i++)
+                {
+                    low[i] = std::min<s32>(low[i], pos[i]);
+                    high[i] = std::max<s32>(high[i], pos[i]);
+                }
+            }
+        }
+        if (!ended || !located) return false;
+        for (u32 i = 0; i < 3; i++)
+        {
+            list.Low[i] = low[i];
+            list.High[i] = high[i];
+        }
+        list.XY = (u16)pos[0] | (u32)(u16)pos[1] << 16;
+        list.Z = pos[2];
+        return true;
+}
+
+// Called at the start of a list. Its length is known from an earlier frame.
+bool GPU3D::SkipList(DisplayList& list) noexcept
+{
+    const u32 sum = Checksum(list.Words, list.Count);
+    if (!list.Known || list.Sum != sum)
+    {
+        // Lists that are built anew all the time do not pay off
+        if (list.Known && list.Misses < 255) list.Misses++;
+        list.Sum = sum;
+        list.Known = true;
+        list.Closed = false;
+        list.Colored = list.Lit = list.Textured = 0;
+        if (list.Misses <= 8 || !(list.Misses & 7)) list.Closed = AnalyzeList(list);
+    }
+    if (!list.Closed) return false;
+
+    UpdateClipMatrix();
+    if (!ClipRowsValid) return false;
+    // Is there a plane that all corners of the box lie beyond? The margin
+    // covers the rounding of the vertices.
+    bool hidden = false;
+    for (u32 axis = 0; axis < 3 && !hidden; axis++)
+    {
+        const s32* const a = ClipRows[axis];
+        const s32* const w = ClipRows[3];
+        s64 above = ((s64)a[3] - w[3] - 8) << 16, below = (-(s64)a[3] - w[3] - 8) << 16;
+        for (u32 i = 0; i < 3; i++)
+        {
+            const s32 up = (a[i] >> 1) - (w[i] >> 1), down = -(a[i] >> 1) - (w[i] >> 1);
+            above += (s64)up * (2 * (up >= 0 ? list.Low[i] : list.High[i]));
+            below += (s64)down * (2 * (down >= 0 ? list.Low[i] : list.High[i]));
+        }
+        hidden = above > 0 || below > 0;
+    }
+    if (!hidden) return false;
+
+    Execute(0x40, &list.Begin);
+    if (list.Colored == 1) Execute(0x20, &list.Color);
+    if (list.Lit) Execute(0x21, &list.Normal);
+    if (list.Colored == 2) Execute(0x20, &list.Color);
+    if (list.Textured)
+    {
+        Execute(0x22, &list.TexCoord);
+        if (list.Lit && (TexParam >> 30) == 2) Execute(0x21, &list.Normal);
+    }
+    memcpy(CurVertex, &list.XY, 4);
+    CurVertex[2] = list.Z;
+    return true;
+}
+
+// The libraries of most games send a list in pieces of a few hundred bytes.
+// Transfers that follow each other in memory without any other command in
+// between belong together.
+u32 GPU3D::FeedList(const u32* words, u32 count) noexcept
+{
+    if (HiddenWords && words == HiddenNext && count <= HiddenWords)
+    {
+        HiddenNext += count;
+        HiddenWords -= count;
+        return count;
+    }
+
+    static DisplayList lists[2 << ListBits];
+    if (words != ListEnd || !CurList)
+    {
+        CurList = nullptr;
+        if (NumCommands == 0 && !FlushRequest && count >= 24)
+        {
+            // Two entries for each hash value, replace the older one
+            DisplayList* const pair = &lists[((u32)((uintptr_t)words >> 2) * 0x9E3779B1u) >> (32 - ListBits) << 1];
+            const bool second = pair[1].Words == words && pair[1].First == count;
+            const bool found = second || (pair[0].Words == words && pair[0].First == count);
+            if (!found) pair[1] = pair[0];
+            DisplayList& list = pair[second];
+            if (found)
+            {
+                if (SkipList(list))
+                {
+                    HiddenNext = words + count;
+                    HiddenWords = list.Count - count;
+                    ListEnd = nullptr;
+                    return count;
+                }
+            }
+            else
+            {
+                list = {};
+                list.Words = words;
+                list.First = count;
+            }
+            CurList = &list;
+            ListLength = 0;
+        }
+    }
+
+    DisplayList* const list = CurList;
+    const u32 length = ListLength + count;
+    const u32 done = Feed(words, count);
+    if (list && done == count)
+    {
+        // Learn the length. The list ends where something else begins.
+        ListLength = length;
+        if (list->Count < length || (list->Count != length && !list->Known))
+        {
+            list->Count = length;
+            list->Known = false;
+        }
+        CurList = list;
+        ListEnd = words + count;
+    }
+    return done;
+}
+
+u32 GPU3D::Feed(const u32* words, u32 count) noexcept
+{
+    const u32* p = words;
+    const u32* const end = words + count;
+    CurList = nullptr;
+
+    while (p < end)
+    {
+        if (NumCommands == 0)
+        {
+            // Packed commands with all their parameters. Each one jumps to
+            // the next.
+            static const void* const jump[256] = {
+                &&nothing, [1 ... 0x1F] = &&other, &&color, &&normal, &&texcoord, &&vertex16, &&vertex10,
+                &&vertexXY, &&vertexXZ, &&vertexYZ, [0x28 ... 0xFF] = &&other};
+            u32 xy = Pair(CurVertex), z = CurVertex[2], packed, param;
+            const auto store = [&] {
+                Pair(CurVertex) = xy;
+                CurVertex[2] = z;
+            };
+#define NEXT goto *jump[(packed >>= 8) & 0xFF]
+            if (FlushRequest) goto queue;
+        word:
+            if (__builtin_expect(p >= end, 0))
+            {
+                store();
+                return p - words;
+            }
+            packed = *p;
+            if (__builtin_expect(end - p < 129, 0) &&
+                CmdNumParams[packed & 0xFF] + CmdNumParams[(packed >> 8) & 0xFF] +
+                CmdNumParams[(packed >> 16) & 0xFF] + CmdNumParams[packed >> 24] >= end - p)
+                goto partial;
+            p++;
+            goto *jump[packed & 0xFF];
+        nothing:
+            if (!packed) goto word;
+            NEXT;
+        color:
+            SetLatchColor(*p++);
+            NEXT;
+        normal:
+            Light(*p++);
+            NEXT;
+        texcoord:
+            param = *p++;
+            if (__builtin_expect((TexParam >> 30) == 1, 0)) Execute(0x22, p - 1);
+            else
+            {
+                Pair(RawTexCoords) = param;
+                Pair(Latch.TexCoords) = param;
+            }
+            NEXT;
+        vertex16:
+            xy = p[0];
+            z = p[1];
+            p += 2;
+            goto vertex;
+        vertex10:
+            param = *p++;
+            xy = (param << 6 & 0xFFC0) | (param << 12 & 0xFFC00000);
+            z = param >> 14 & 0xFFC0;
+            goto vertex;
+        vertexXY:
+            xy = *p++;
+            goto vertex;
+        vertexXZ:
+            param = *p++;
+            xy = (xy & 0xFFFF0000) | (param & 0xFFFF);
+            z = param >> 16;
+            goto vertex;
+        vertexYZ:
+            param = *p++;
+            xy = (xy & 0xFFFF) | param << 16;
+            z = param >> 16;
+        vertex:
+            SubmitVertex(xy, z);
+            NEXT;
+        other:
+            {
+                const u32 cmd = packed & 0xFF;
+                store();
+                Execute(cmd, p);
+                p += CmdNumParams[cmd];
+                xy = Pair(CurVertex); // 0x28 changes it
+                z = CurVertex[2];
+            }
+            if (__builtin_expect(!FlushRequest, 1)) NEXT;
+            // The rest of the word has to wait
+            while (packed >>= 8)
+            {
+                const u32 next = packed & 0xFF;
+                if (!next) continue;
+                const u32 n = CmdNumParams[next];
+                if (!n) Enqueue(next, 0);
+                for (u32 i = 0; i < n; i++) Enqueue(next, *p++);
+            }
+        partial:
+#undef NEXT
+            store();
+        queue:
+            if (p >= end) return p - words;
+            CurCommand = *p++;
+            if (CurCommand == 0) continue;
+            NumCommands = 4;
+        }
+        else
+        {
+            const u32 cmd = CurCommand & 0xFF;
+            Command(cmd, *p++);
+            if (++ParamCount < TotalParams)
+            {
+                if (NDS.CPUStop & CPUStop_GXStall) break;
+                continue;
+            }
+            CurCommand >>= 8;
+            NumCommands--;
+        }
+
+        // Commands without parameters run right after their predecessor
+        while (NumCommands)
+        {
+            const u32 cmd = CurCommand & 0xFF;
+            TotalParams = CmdNumParams[cmd];
+            ParamCount = 0;
+            if (TotalParams) break;
+            if (cmd) Command(cmd, 0);
+            CurCommand >>= 8;
+            NumCommands--;
+        }
+        if (__builtin_expect(FlushRequest && (NDS.CPUStop & CPUStop_GXStall), 0)) break;
+    }
+    return p - words;
+}
+#else
 s32 GPU3D::CyclesToRunFor() const noexcept
 {
     if (CycleCount < 0) return 0;
@@ -2388,6 +3706,7 @@ void GPU3D::Run() noexcept
         if (NumTestCommands == 0)    GXStat &= ~(1<<0);
     }
 }
+#endif
 
 
 void GPU3D::CheckFIFOIRQ() noexcept
@@ -2410,6 +3729,244 @@ void GPU3D::CheckFIFODMA() noexcept
 }
 
 
+#ifdef MELONDS_NDS_ONLY
+void GPU3D::SelectBank() noexcept
+{
+    CurVertexRAM = &VertexRAM[CurRAMBank ? 6144 : 0];
+    CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
+}
+
+// Opaque polygons come first, then translucent ones. Each by the bottom line,
+// then by the top line, then as they were sent. The game may ask to leave out
+// the translucent ones.
+void GPU3D::SortPolygons() noexcept
+{
+    static u32 parts[2][2048];
+    const u32* const keys = &PolygonKeys[CurRAMBank ? 2048 : 0];
+    u32 io = 0, it = NumOpaquePolygons;
+    for (u32 i = 0; i < NumPolygons; i++)
+        parts[0][keys[i] >> 27 ? it++ : io++] = keys[i];
+    const auto sort = [](u32 begin, u32 end) {
+        bool sorted = true;
+        for (u32 i = begin + 1; i < end && sorted; i++) sorted = parts[0][i - 1] < parts[0][i];
+        if (sorted) return;
+        if (end - begin < 48)
+        {
+            for (u32 i = begin + 1; i < end; i++)
+            {
+                const u32 key = parts[0][i];
+                u32 k = i;
+                for (; k > begin && parts[0][k - 1] > key; k--) parts[0][k] = parts[0][k - 1];
+                parts[0][k] = key;
+            }
+            return;
+        }
+        u16 count[2][256] = {};
+        for (u32 i = begin; i < end; i++)
+        {
+            const u32 key = parts[0][i];
+            count[0][key >> 11 & 255]++;
+            count[1][key >> 19 & 255]++;
+        }
+        u32 a = begin, b = begin;
+        for (u32 i = 0; i < 256; i++)
+        {
+            const u32 na = count[0][i], nb = count[1][i];
+            count[0][i] = a;
+            count[1][i] = b;
+            a += na;
+            b += nb;
+        }
+        for (u32 i = begin; i < end; i++) parts[1][count[0][parts[0][i] >> 11 & 255]++] = parts[0][i];
+        for (u32 i = begin; i < end; i++) parts[0][count[1][parts[1][i] >> 19 & 255]++] = parts[1][i];
+    };
+    sort(0, NumOpaquePolygons);
+    if (!(FlushAttributes & 0x1)) sort(NumOpaquePolygons, NumPolygons);
+    for (u32 i = 0; i < NumPolygons; i++) RenderOrder[i] = parts[0][i] & 2047;
+}
+
+static void ExpandVertex(Vertex& to, const GeoVertex& from) noexcept
+{
+    memset(&to, 0, sizeof(to));
+    to.Position[3] = from.W;
+    to.HiresPosition[0] = from.Z;
+    to.TexCoords[0] = from.S;
+    to.TexCoords[1] = from.T;
+    to.Clipped = from.Clipped;
+    to.FinalPosition[0] = from.X;
+    to.FinalPosition[1] = from.Y;
+    for (u32 i = 0; i < 3; i++)
+    {
+        const s32 color = from.Color[i] >> 1;
+        to.Color[i] = (color << 12) + 0xFFF;
+        to.FinalColor[i] = color ? (color << 4) + 0xF : 0;
+    }
+}
+
+static void ExpandPolygon(Polygon& to, const GeoPolygon& from, const GeoVertex* source, Vertex* vertices) noexcept
+{
+    memset(&to, 0, sizeof(to));
+    const u32 count = to.NumVertices = from.NumVertices;
+    to.Attr = from.Attr;
+    to.TexParam = from.TexParam;
+    to.TexPalette = from.TexPalette;
+    to.SortKey = from.SortKey;
+    to.Type = from.Type;
+    to.WBuffer = from.Flags & GeoPolygon::WBuffer;
+    to.Degenerate = from.Flags & GeoPolygon::Degenerate;
+    to.FacingView = from.Flags & GeoPolygon::FacingView;
+    to.Translucent = from.Flags & GeoPolygon::Translucent;
+    to.IsShadowMask = from.Flags & GeoPolygon::ShadowMask;
+    to.IsShadow = from.Flags & GeoPolygon::Shadow;
+    to.YTop = 192;
+    to.XTop = 256;
+    u32 bits = 0;
+    for (u32 i = 0; i < count; i++)
+    {
+        const u32 at = from.Base + from.Offset[i];
+        const GeoVertex& v = source[at];
+        to.Vertices[i] = &vertices[at];
+        to.FinalZ[i] = v.Z;
+        to.FinalW[i] = v.W;
+        bits |= v.W;
+        if (v.Y < to.YTop)
+        {
+            to.XTop = v.X; to.YTop = v.Y; to.VTop = i;
+        }
+        if (v.Y > to.YBottom || (v.Y == to.YBottom && v.X > to.XBottom))
+        {
+            to.XBottom = v.X; to.YBottom = v.Y; to.VBottom = i;
+        }
+    }
+    // W is normalized, such that all the polygon's W values fit within 16 bits,
+    // both ways (two W's that span 12 bits or less are brought to 16 bits)
+    // the viewport transform for X/Y/Z uses the original W values, but
+    // when W-buffering is used, the normalized W is used
+    // W normalization is applied to separate polygons, even within strips
+    const u32 wsize = bits ? (35 - __builtin_clz(bits)) & ~3u : 0;
+    const u32 left = wsize < 16 ? 16 - wsize : 0, right = wsize < 16 ? 0 : wsize - 16;
+    for (u32 i = 0; i < count; i++)
+    {
+        to.FinalW[i] = to.FinalW[i] << left >> right;
+        if (to.WBuffer) to.FinalZ[i] = to.FinalW[i] << right >> left;
+    }
+}
+
+void GPU3D::Expand() noexcept
+{
+    static std::vector<Vertex> vertices(6144);
+    static std::vector<Polygon> polygons(2048);
+    for (u32 i = 0; i < RenderNumPolygons; i++)
+    {
+        const GeoPolygon& from = RenderPolygons[RenderOrder[i]];
+        for (u32 k = 0; k < from.NumVertices; k++)
+        {
+            const u32 at = from.Base + from.Offset[k];
+            ExpandVertex(vertices[at], RenderVertices[at]);
+        }
+        ExpandPolygon(polygons[i], from, RenderVertices, vertices.data());
+        RenderPolygonRAM[i] = &polygons[i];
+    }
+}
+
+// In the format of the other builds
+void GPU3D::DoSavestateGeometry(Savestate* file) noexcept
+{
+    for (GeoVertex& v : VertexRAM)
+    {
+        Vertex full;
+        if (file->Saving) ExpandVertex(full, v);
+        full.DoSavestate(file);
+        if (file->Saving) continue;
+        v = {(s16)full.FinalPosition[0], (s16)full.FinalPosition[1], full.Position[3],
+             {(u8)(full.FinalColor[0] >> 3), (u8)(full.FinalColor[1] >> 3), (u8)(full.FinalColor[2] >> 3)},
+             full.Clipped, full.HiresPosition[0], full.TexCoords[0], full.TexCoords[1]};
+    }
+    GeoSummary sums[2];
+    static const u32 none = UINT32_MAX;
+    for (u32 i = 0; i < 2048 * 2; i++)
+    {
+        GeoPolygon& poly = PolygonRAM[i];
+        const u32 bank = i / 2048 * 6144;
+        Polygon full {};
+        if (file->Saving) ExpandPolygon(full, poly, &VertexRAM[bank], nullptr);
+        u32 index[10];
+        for (u32 j = 0; j < 10; j++)
+        {
+            index[j] = file->Saving && j < full.NumVertices ? bank + poly.Base + poly.Offset[j] : none;
+            file->Var32(&index[j]);
+        }
+        file->Var32(&full.NumVertices);
+        file->VarArray(full.FinalZ, sizeof(s32)*10);
+        file->VarArray(full.FinalW, sizeof(s32)*10);
+        file->Bool32(&full.WBuffer);
+        file->Var32(&full.Attr);
+        file->Var32(&full.TexParam);
+        file->Var32(&full.TexPalette);
+        file->Bool32(&full.FacingView);
+        file->Bool32(&full.Translucent);
+        file->Bool32(&full.IsShadowMask);
+        file->Bool32(&full.IsShadow);
+        if (file->IsAtLeastVersion(4, 1)) file->Var32((u32*)&full.Type);
+        file->Var32(&full.VTop);
+        file->Var32(&full.VBottom);
+        file->Var32((u32*)&full.YTop);
+        file->Var32((u32*)&full.YBottom);
+        file->Var32((u32*)&full.XTop);
+        file->Var32((u32*)&full.XBottom);
+        file->Var32(&full.SortKey);
+        if (file->Saving) continue;
+
+        u32 least = none, greatest = 0, near = none, most = 0;
+        s32 depth = 0;
+        const u32 count = std::min(full.NumVertices, 10u);
+        bool valid = true;
+        for (u32 j = 0; j < count; j++)
+        {
+            if (index[j] < bank || index[j] >= bank + 6144)
+            {
+                valid = false;
+                break;
+            }
+            const GeoVertex& v = VertexRAM[index[j]];
+            least = std::min(least, index[j] - bank);
+            greatest = std::max(greatest, index[j] - bank);
+            near = std::min(near, (u32)v.W);
+            most = std::max(most, (u32)v.W);
+            depth = std::max(depth, v.Z);
+        }
+        poly = {full.Attr, full.TexParam, full.TexPalette, full.SortKey};
+        PolygonKeys[i] = full.SortKey << 11 | (i & 2047);
+        if (!valid || greatest - least > 127 || !count)
+        {
+            poly.Flags = GeoPolygon::Degenerate;
+            continue;
+        }
+        const bool degenerate = near == 0 || full.YBottom > 192;
+        poly.NumVertices = count;
+        poly.Type = full.Type;
+        poly.Flags = (full.WBuffer ? GeoPolygon::WBuffer : 0) | (degenerate ? GeoPolygon::Degenerate : 0) |
+                     (full.FacingView ? GeoPolygon::FacingView : 0) | (full.Translucent ? GeoPolygon::Translucent : 0) |
+                     (full.IsShadowMask ? GeoPolygon::ShadowMask : 0) | (full.IsShadow ? GeoPolygon::Shadow : 0);
+        poly.Base = least;
+        for (u32 j = 0; j < count; j++) poly.Offset[j] = index[j] - bank - least;
+        // Polygons of earlier frames count as well, which does no harm.
+        GeoSummary& sum = sums[i / 2048];
+        sum.Kinds |= poly.Flags;
+        sum.Modes |= 1 << (poly.Attr >> 4 & 3);
+        if (full.WBuffer && !degenerate) sum.NearW = std::min(sum.NearW, near);
+        if (poly.Attr & 0x8000) sum.FoggyDepth = std::max(sum.FoggyDepth, full.WBuffer ? (s32)most : depth);
+    }
+    if (!file->Saving)
+    {
+        const u32 cur = CurRAMBank ? 1 : 0, other = cur ^ 1;
+        Summary = sums[cur];
+        RenderSummary = sums[other];
+        RenderVertices = &VertexRAM[6144 * other];
+        RenderPolygons = &PolygonRAM[2048 * other];
+    }
+}
+#else
 bool YSort(Polygon* a, Polygon* b)
 {
     // polygon sorting rules:
@@ -2421,6 +3978,7 @@ bool YSort(Polygon* a, Polygon* b)
 
     return a->SortKey < b->SortKey;
 }
+#endif
 
 void GPU3D::VBlank() noexcept
 {
@@ -2432,6 +3990,9 @@ void GPU3D::VBlank() noexcept
             {
                 if (NumPolygons)
                 {
+#ifdef MELONDS_NDS_ONLY
+                    SortPolygons();
+#else
                     // separate translucent polygons from opaque ones
 
                     u32 io = 0, it = NumOpaquePolygons;
@@ -2449,8 +4010,14 @@ void GPU3D::VBlank() noexcept
                     std::stable_sort(RenderPolygonRAM.begin(),
                         RenderPolygonRAM.begin() + ((FlushAttributes & 0x1) ? NumOpaquePolygons : NumPolygons),
                         YSort);
+#endif
                 }
 
+#ifdef MELONDS_NDS_ONLY
+                RenderVertices = CurVertexRAM;
+                RenderPolygons = CurPolygonRAM;
+                RenderSummary = Summary;
+#endif
                 RenderNumPolygons = NumPolygons;
                 RenderFrameIdentical = false;
             }
@@ -2487,14 +4054,23 @@ void GPU3D::VBlank() noexcept
         if (FlushRequest)
         {
             CurRAMBank = CurRAMBank?0:1;
+#ifdef MELONDS_NDS_ONLY
+            Summary = {};
+            LastStripPolygon = nullptr;
+            SelectBank();
+#else
             CurVertexRAM = &VertexRAM[CurRAMBank ? 6144 : 0];
             CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
+#endif
 
             NumVertices = 0;
             NumPolygons = 0;
             NumOpaquePolygons = 0;
 
             FlushRequest = 0;
+#ifdef MELONDS_NDS_ONLY
+            Drain();
+#endif
         }
     }
 }
@@ -2508,6 +4084,12 @@ void GPU3D::SetRenderXPos(u16 xpos, u16 mask) noexcept
 }
 
 
+#ifdef MELONDS_NDS_ONLY
+void GPU3D::WriteToGXFIFO(u32 val) noexcept
+{
+    Feed(&val, 1);
+}
+#else
 void GPU3D::WriteToGXFIFO(u32 val) noexcept
 {
     if (NumCommands == 0)
@@ -2545,6 +4127,7 @@ void GPU3D::WriteToGXFIFO(u32 val) noexcept
             break;
     }
 }
+#endif
 
 
 u8 GPU3D::Read8(u32 addr) noexcept
@@ -2822,6 +4405,20 @@ void GPU3D::Write16(u32 addr, u16 val) noexcept
 
 void GPU3D::Write32(u32 addr, u32 val) noexcept
 {
+#ifdef __SYMBIAN32__
+    // Geometry commands first: no register handled below shares their range.
+    if (addr - 0x04000400 < 0x1CC)
+    {
+        if (!GeometryEnabled) return;
+        if (addr < 0x04000440)
+        {
+            WriteToGXFIFO(val);
+            return;
+        }
+        Command((addr & 0x1FC) >> 2, val);
+        return;
+    }
+#endif
     if (!RenderingEnabled && addr >= 0x04000320 && addr < 0x04000400) return;
     if (!GeometryEnabled  && addr >= 0x04000400 && addr < 0x04000700) return;
 
@@ -2881,10 +4478,14 @@ void GPU3D::Write32(u32 addr, u32 val) noexcept
 
     if (addr >= 0x04000440 && addr < 0x040005CC)
     {
+#ifdef MELONDS_NDS_ONLY
+        Command((addr & 0x1FC) >> 2, val);
+#else
         CmdFIFOEntry entry;
         entry.Command = (addr & 0x1FC) >> 2;
         entry.Param = val;
         CmdFIFOWrite(entry);
+#endif
         return;
     }
 

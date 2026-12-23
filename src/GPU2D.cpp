@@ -260,6 +260,12 @@ u32 GPU2D::Read32(u32 addr)
 
 void GPU2D::Write8(u32 addr, u8 val)
 {
+#ifdef MELONDS_NDS_ONLY
+    GPU.Sync();
+#endif
+#ifdef __SYMBIAN32__
+    GPU.Unsettled = GPU.SettleLines;
+#endif
     switch (addr & 0x00000FFF)
     {
     case 0x000:
@@ -364,6 +370,12 @@ void GPU2D::Write8(u32 addr, u8 val)
 
 void GPU2D::Write16(u32 addr, u16 val)
 {
+#ifdef MELONDS_NDS_ONLY
+    GPU.Sync();
+#endif
+#ifdef __SYMBIAN32__
+    GPU.Unsettled = GPU.SettleLines;
+#endif
     switch (addr & 0x00000FFF)
     {
     case 0x000:
@@ -497,6 +509,12 @@ void GPU2D::Write16(u32 addr, u16 val)
 
 void GPU2D::Write32(u32 addr, u32 val)
 {
+#ifdef MELONDS_NDS_ONLY
+    GPU.Sync();
+#endif
+#ifdef __SYMBIAN32__
+    GPU.Unsettled = GPU.SettleLines;
+#endif
     switch (addr & 0x00000FFF)
     {
     case 0x000:
@@ -652,6 +670,18 @@ void GPU2D::UpdateRegistersPostDraw(bool reset)
             BGXRef[i] += BGRotB[i];
             BGYRef[i] += BGRotD[i];
         }
+    }
+}
+
+void GPU2D::StepReference()
+{
+    if (!Enabled || !(LayerEnable & 12)) return;
+    for (int i = 0; i < 2; i++)
+    {
+        if (!(LayerEnable & (4<<i)))
+            continue;
+        BGXRef[i] += BGRotB[i];
+        BGYRef[i] += BGRotD[i];
     }
 }
 

@@ -33,8 +33,9 @@ enum
 
 template <int outputFmt>
 void ConvertBitmapTexture(u32 width, u32 height, u32* output, u32 addr, GPU& gpu);
+// The range of the palette it uses goes to palFirst and palLast, relative to palAddr.
 template <int outputFmt>
-void ConvertCompressedTexture(u32 width, u32 height, u32* output, u32 addr, u32 addrAux, u32 palAddr, GPU& gpu);
+void ConvertCompressedTexture(u32 width, u32 height, u32* output, u32 addr, u32 addrAux, u32 palAddr, u32& palFirst, u32& palLast, GPU& gpu);
 template <int outputFmt, int X, int Y>
 void ConvertAXIYTexture(u32 width, u32 height, u32* output, u32 addr, u32 palAddr, GPU& gpu);
 template <int outputFmt, int colorBits>
@@ -47,6 +48,28 @@ public:
     Texcache(melonDS::GPU& gpu, const TexLoaderT& texloader)
         : GPU(gpu), TexLoader(texloader) // probably better if this would be a move constructor???
     {}
+
+    // Both halves depend on the order of the words. Much cheaper than XXH64
+    // on a CPU with registers of 32 bits.
+    static u64 Hash(const u8* data, u32 size, u64 seed)
+    {
+        u32 a = (u32)seed + size, b = (u32)(seed >> 32) ^ 0x9E3779B9;
+        const u32* p = (const u32*)data;
+        for (u32 count = size >> 4; count; count--, p += 4)
+        {
+            const u32 w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3];
+            a = (a << 5 | a >> 27) + w0;
+            b = (b << 11 | b >> 21) ^ (w1 + a);
+            a = (a << 5 | a >> 27) + w2;
+            b = (b << 11 | b >> 21) ^ (w3 + a);
+        }
+        for (u32 rest = size & 15; rest >= 4; rest -= 4)
+        {
+            a = (a << 5 | a >> 27) + *p++;
+            b = (b << 11 | b >> 21) ^ a;
+        }
+        return (u64)(b * 0x9E3779B1u) << 32 | (a * 0x85EBCA77u);
+    }
 
     u64 MaskedHash(u8* vram, u32 vramSize, u32 addr, u32 size)
     {
@@ -62,7 +85,7 @@ public:
                 // fits completely inside
                 pieceSize = size;
 
-            hash = XXH64(&vram[addr], pieceSize, hash);
+            hash = Hash(&vram[addr], pieceSize, hash);
 
             addr += pieceSize;
             addr &= (vramSize - 1);
@@ -82,7 +105,7 @@ public:
         u64 entriesCount = ((startBit + bitsCount + 0x3F) >> 6) - startEntry;
         for (u32 j = startEntry; j < startEntry + entriesCount; j++)
         {
-            if (GetRangedBitMask(j, startBit, bitsCount) & dirty[j & ((vramSize / VRAMDirtyGranularity)-1)])
+            if (GetRangedBitMask(j, startBit, bitsCount) & dirty[j & ((vramSize / (64*VRAMDirtyGranularity))-1)])
             {
                 if (MaskedHash(vram, vramSize, start, size) != oldHash)
                     return true;
@@ -219,10 +242,12 @@ public:
             entry.TextureRAMSize[0] = width*height/16*4;
             entry.TextureRAMStart[1] = slot1addr;
             entry.TextureRAMSize[1] = width*height/16*2;
-            entry.TexPalStart = palBase*16;
-            entry.TexPalSize = 0x10000;
+            entry.TexPalStart = (palBase*16) & 0x1FFFF;
 
-            ConvertCompressedTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, slot1addr, entry.TexPalStart, GPU);
+            u32 first, last;
+            ConvertCompressedTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, slot1addr, entry.TexPalStart, first, last, GPU);
+            entry.TexPalStart = (entry.TexPalStart + first) & 0x1FFFF;
+            entry.TexPalSize = last - first;
         }
         else
         {
@@ -277,7 +302,13 @@ public:
             texArrays.resize(texArrays.size()+1);
             TexHandleT& array = texArrays[texArrays.size()-1];
 
-            u32 layers = std::min<u32>((8*1024*1024) / (width*height*4), 64);
+            u32 layers;
+            // A loader can pack several textures of one size into a block
+            // of a shared atlas, and chooses how many fit.
+            if constexpr (requires { TexLoader.Layers(width, height); })
+                layers = TexLoader.Layers(width, height);
+            else
+                layers = std::min<u32>((8*1024*1024) / (width*height*4), 64);
 
             // allocate new array texture
             //printf("allocating new layer set for %d %d %d %d\n", width, height, texArrays.size()-1, array.ImageDescriptor);

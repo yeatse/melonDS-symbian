@@ -22,6 +22,7 @@
 #include "GPU3D.h"
 #include "Platform.h"
 #include <thread>
+#include "../symbian/cpu/math_unit.h"
 #include <atomic>
 
 namespace melonDS
@@ -71,6 +72,16 @@ private:
     // interpolation, avoiding precision loss from the aforementioned approximation.
     // Which is desirable when using the GPU to draw 2D graphics.
 
+    // ARM11 has no hardware divide. The common screen-sized span uses
+    // a table lookup and UMULL with exact correction, including endpoints.
+    static constexpr auto Reciprocals = [] {
+        std::array<u32,257> table {};
+        for (u32 i = 1; i <= 256; ++i) table[i] = 0xFFFFFFFFu / i;
+        return table;
+    }();
+    // (1 << bits) / n for 1 <= n <= 256
+    template<int bits>
+    static constexpr s32 PowerOver(s32 n) { return (Reciprocals[n] >> (32 - bits)) + ((n & (n - 1)) == 0); }
     template<int dir>
     class Interpolator
     {
@@ -90,6 +101,9 @@ private:
 
             // calculate reciprocal for Z interpolation
             // TODO eventually: use a faster reciprocal function?
+            if (u32(xdiff - 1) < 256)
+                xrecip_z = PowerOver<22>(xdiff);
+            else
             if (this->xdiff != 0)
                 this->xrecip_z = (1<<22) / this->xdiff;
             else
@@ -137,8 +151,69 @@ private:
                 // this seems to be a proper division on hardware :/
                 // I haven't been able to find cases that produce imperfect output
                 if (den == 0) yfactor = 0;
-                else          yfactor = num / den;
+                // ARM11 has VFPv2 but no UDIV. Both operands are exact
+                // in binary64. A nonintegral quotient is at least 1/den
+                // from the next integer, well above the rounding error
+                // (num < 2^32, with 53 bits of significand).
+                else          yfactor = u32(double(num) / double(den));
             }
+        }
+
+        constexpr s32 DepthAt(s32 position, s32 z0, s32 z1)
+        {
+            // Z-buffer interpolation is linear. Delay perspective division
+            // until a fragment passes one of the two depth tests.
+            if (!wbuffer) x = position - x0;
+            else
+                SetX(position);
+            return InterpolateZ(z0, z1);
+        }
+
+        constexpr void PrepareColor(s32 position)
+        {
+            if (!wbuffer && !linear) SetX(position);
+        }
+
+        // Use the same signed X slope for either direction. For a
+        // decreasing component the reference evaluates
+        // b + floor((a-b)*(256-f)/256), exactly a + floor((b-a)*f/256).
+        // DS color and signed texture endpoints fit in 16 bits.
+        [[gnu::always_inline]] void Pixel(s32 l, s32 r, s32 g0, s32 g1, s32 b0, s32 b1,
+                                         s32 s0, s32 s1, s32 t0, s32 t1,
+                                         u32& vr, u32& vg, u32& vb, s16& s, s16& t) const
+        {
+            static_assert(dir == 0);
+            if (!linear && xdiff && yfactor <= 256)
+            {
+                const s32 f = yfactor;
+                vr = l  + (((r  - l)  * f) >> 8);
+                vg = g0 + (((g1 - g0) * f) >> 8);
+                vb = b0 + (((b1 - b0) * f) >> 8);
+                s  = s0 + (((s1 - s0) * f) >> 8);
+                t  = t0 + (((t1 - t0) * f) >> 8);
+                return;
+            }
+            vr = Interpolate(l, r);
+            vg = Interpolate(g0, g1);
+            vb = Interpolate(b0, b1);
+            s = Interpolate(s0, s1);
+            t = Interpolate(t0, t1);
+        }
+
+        // Five attributes along one edge with a shared factor. For a
+        // decreasing component b + ((a-b)*(2^s-f) >> s) equals
+        // a + ((b-a)*f >> s), so one signed form covers both orders.
+        [[gnu::always_inline]] void Interpolate5(const s32 *a, const s32 *b, s32 *out) const
+        {
+            if (!linear && xdiff && yfactor <= (1 << shift))
+            {
+                const s32 f = yfactor;
+                for (int i = 0; i < 5; ++i)
+                    out[i] = a[i] + (((b[i] - a[i]) * f) >> shift);
+                return;
+            }
+            for (int i = 0; i < 5; ++i)
+                out[i] = Interpolate(a[i], b[i]);
         }
 
         constexpr s32 Interpolate(s32 y0, s32 y1) const
@@ -156,6 +231,24 @@ private:
             else
             {
                 // linear interpolation
+                if (u32(xdiff - 1) < 256 && u32(x) <= u32(xdiff))
+                {
+                    const u32 diff = y0 < y1 ? u32(y1) - u32(y0) : u32(y0) - u32(y1);
+                    if (diff < (1u << 24))
+                    {
+                        const u32 n = diff * (y0 < y1 ? x : xdiff - x);
+                        const u32 q = (u64(n) * Reciprocals[xdiff]) >> 32;
+                        return std::min(y0, y1) + s32(q + (n - q * xdiff >= u32(xdiff)));
+                    }
+                }
+                {
+                    // Off-screen extents can exceed the reciprocal table.
+                    // Exact quotient without the libgcc 64-bit divide.
+                    const s64 n = y0 < y1 ? (s64)(y1-y0) * x : (s64)(y0-y1) * (xdiff - x);
+                    s64 q, rem;
+                    if (belle::math_unit::Divide(n, xdiff, q, rem))
+                        return std::min(y0, y1) + s32(q);
+                }
                 if (y0 < y1)
                     return y0 + (s64)(y1-y0) * x / xdiff;
                 else
@@ -197,10 +290,11 @@ private:
                 if (dir)
                 {
                     int shift = 0;
-                    while (disp > 0x3FF)
+                    // disp > 0: the loop below shifts until 10 bits remain.
+                    if (disp > 0x3FF)
                     {
-                        disp >>= 1;
-                        shift++;
+                        shift = 22 - __builtin_clz(u32(disp));
+                        disp >>= shift;
                     }
 
                     return base + ((((s64)disp * factor * xrecip_z) >> 22) << shift);
@@ -212,6 +306,7 @@ private:
                 }
             }
         }
+
 
     private:
         s32 x0, x1, xdiff, x;
@@ -289,7 +384,7 @@ private:
                 Increment = 0x40000;
             else
             {
-                s32 yrecip = (1<<18) / ylen;
+                s32 yrecip = u32(ylen - 1) < 256 ? PowerOver<18>(ylen) : (1<<18) / ylen;
                 Increment = (x1-x0) * yrecip;
                 if (Increment < 0) Increment = -Increment;
             }
@@ -322,6 +417,9 @@ private:
             Interp.SetX(y);
 
             // used for calculating AA coverage
+            // Exact for these operands: the error is below 2^-32 * 2^18
+            if (XMajor && u32(xlen - 1) < 256) xcov_incr = ((u64)(ylen << 10) * ((u64)Reciprocals[xlen] + 1)) >> 32;
+            else
             if (XMajor) xcov_incr = (ylen << 10) / xlen;
 
             return x;
@@ -368,7 +466,7 @@ private:
             if (Negative) startx = xlen - startx;
             if (side)     startx = startx - *length + 1;
 
-            s32 startcov = (((startx << 10) + 0x1FF) * ylen) / xlen;
+            s32 startcov = (s32)((double)(((startx << 10) + 0x1FF) * ylen) / (double)xlen);
             *coverage = (1<<31) | ((startcov & 0x3FF) << 12) | (xcov_incr & 0x3FF);
 
             if constexpr (swapped) *length = 1;
@@ -414,6 +512,7 @@ private:
             else
                 return EdgeParams_YMajor<swapped>(length, coverage);
         }
+
 
         s32 Increment;
         bool Negative;

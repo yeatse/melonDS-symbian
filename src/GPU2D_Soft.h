@@ -19,6 +19,9 @@
 #pragma once
 
 #include "GPU2D.h"
+#ifdef MELONDS_NDS_ONLY
+#include <memory>
+#endif
 
 namespace melonDS
 {
@@ -38,6 +41,7 @@ public:
     void VBlankEnd() override {};
 
 private:
+    friend class SoftRenderer;
     SoftRenderer& Parent;
 
     enum
@@ -59,6 +63,9 @@ private:
     alignas(8) u8 OBJWindow[256];
 
     u32 NumSprites;
+    void DrawObjectRow(u32 line, const u16* oam, u32 disp, bool enabled);
+    const u16* SpriteOAM;
+    u32 SpriteDisp;
 
     u8* CurBGXMosaicTable;
     array2d<u8, 16, 256> MosaicTable = []() constexpr

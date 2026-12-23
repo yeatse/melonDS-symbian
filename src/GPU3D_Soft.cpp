@@ -17,6 +17,10 @@
 */
 
 #include "GPU3D_Soft.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/app/profile.h"
+#include "../symbian/video/raster.h"
+#endif
 
 #include <algorithm>
 #include <stdio.h>
@@ -708,6 +712,12 @@ void SoftRenderer3D::SetupPolygon(SoftRenderer3D::RendererPolygon* rp, Polygon* 
     }
 }
 
+#ifdef __SYMBIAN32__
+// Walk only the vertex rows of the polygon. Each run of rows between two
+// edge setups goes to the GPU, which steps both slopes per scanline with
+// the rules of RenderPolygonScanline.
+#endif
+
 void SoftRenderer3D::RenderShadowMaskScanline(RendererPolygon* rp, s32 y)
 {
     Polygon* polygon = rp->PolyData;
@@ -864,9 +874,7 @@ void SoftRenderer3D::RenderShadowMaskScanline(RendererPolygon* rp, s32 y)
     {
         u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
 
-        interpX.SetX(x);
-
-        s32 z = interpX.InterpolateZ(zl, zr);
+        s32 z = interpX.DepthAt(x, zl, zr);
         u32 dstattr = AttrBuffer[pixeladdr];
 
         if (!fnDepthTest(DepthBuffer[pixeladdr], z, dstattr))
@@ -890,9 +898,7 @@ void SoftRenderer3D::RenderShadowMaskScanline(RendererPolygon* rp, s32 y)
     {
         u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
 
-        interpX.SetX(x);
-
-        s32 z = interpX.InterpolateZ(zl, zr);
+        s32 z = interpX.DepthAt(x, zl, zr);
         u32 dstattr = AttrBuffer[pixeladdr];
 
         if (!fnDepthTest(DepthBuffer[pixeladdr], z, dstattr))
@@ -916,9 +922,7 @@ void SoftRenderer3D::RenderShadowMaskScanline(RendererPolygon* rp, s32 y)
     {
         u32 pixeladdr = FirstPixelOffset + (y*ScanlineWidth) + x;
 
-        interpX.SetX(x);
-
-        s32 z = interpX.InterpolateZ(zl, zr);
+        s32 z = interpX.DepthAt(x, zl, zr);
         u32 dstattr = AttrBuffer[pixeladdr];
 
         if (!fnDepthTest(DepthBuffer[pixeladdr], z, dstattr))
@@ -968,6 +972,7 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
             SetupPolygonRightEdge(rp, y);
         }
     }
+
 
     Vertex *vlcur, *vlnext, *vrcur, *vrnext;
     s32 xstart, xend;
@@ -1072,19 +1077,21 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
 
     // interpolate attributes along Y
 
-    s32 rl = interp_start->Interpolate(vlcur->FinalColor[0], vlnext->FinalColor[0]);
-    s32 gl = interp_start->Interpolate(vlcur->FinalColor[1], vlnext->FinalColor[1]);
-    s32 bl = interp_start->Interpolate(vlcur->FinalColor[2], vlnext->FinalColor[2]);
-
-    s32 sl = interp_start->Interpolate(vlcur->TexCoords[0], vlnext->TexCoords[0]);
-    s32 tl = interp_start->Interpolate(vlcur->TexCoords[1], vlnext->TexCoords[1]);
-
-    s32 rr = interp_end->Interpolate(vrcur->FinalColor[0], vrnext->FinalColor[0]);
-    s32 gr = interp_end->Interpolate(vrcur->FinalColor[1], vrnext->FinalColor[1]);
-    s32 br = interp_end->Interpolate(vrcur->FinalColor[2], vrnext->FinalColor[2]);
-
-    s32 sr = interp_end->Interpolate(vrcur->TexCoords[0], vrnext->TexCoords[0]);
-    s32 tr = interp_end->Interpolate(vrcur->TexCoords[1], vrnext->TexCoords[1]);
+    s32 left[5], right[5];
+    {
+        const s32 a[5] = {vlcur->FinalColor[0], vlcur->FinalColor[1], vlcur->FinalColor[2],
+                          vlcur->TexCoords[0], vlcur->TexCoords[1]};
+        const s32 b[5] = {vlnext->FinalColor[0], vlnext->FinalColor[1], vlnext->FinalColor[2],
+                          vlnext->TexCoords[0], vlnext->TexCoords[1]};
+        interp_start->Interpolate5(a, b, left);
+        const s32 c[5] = {vrcur->FinalColor[0], vrcur->FinalColor[1], vrcur->FinalColor[2],
+                          vrcur->TexCoords[0], vrcur->TexCoords[1]};
+        const s32 d[5] = {vrnext->FinalColor[0], vrnext->FinalColor[1], vrnext->FinalColor[2],
+                          vrnext->TexCoords[0], vrnext->TexCoords[1]};
+        interp_end->Interpolate5(c, d, right);
+    }
+    s32 rl = left[0], gl = left[1], bl = left[2], sl = left[3], tl = left[4];
+    s32 rr = right[0], gr = right[1], br = right[2], sr = right[3], tr = right[4];
 
     // in wireframe mode, there are special rules for equal Z (TODO)
 
@@ -1131,9 +1138,7 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
                 dstattr &= ~0xF; // quick way to prevent drawing the shadow under antialiased edges
         }
 
-        interpX.SetX(x);
-
-        s32 z = interpX.InterpolateZ(zl, zr);
+        s32 z = interpX.DepthAt(x, zl, zr);
 
         // if depth test against the topmost pixel fails, test
         // against the pixel underneath
@@ -1147,12 +1152,10 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
                 continue;
         }
 
-        u32 vr = interpX.Interpolate(rl, rr);
-        u32 vg = interpX.Interpolate(gl, gr);
-        u32 vb = interpX.Interpolate(bl, br);
-
-        s16 s = interpX.Interpolate(sl, sr);
-        s16 t = interpX.Interpolate(tl, tr);
+        interpX.PrepareColor(x);
+        u32 vr, vg, vb;
+        s16 s, t;
+        interpX.Pixel(rl, rr, gl, gr, bl, br, sl, sr, tl, tr, vr, vg, vb, s, t);
 
         u32 color = RenderPixel(polygon, vr>>3, vg>>3, vb>>3, s, t);
         u8 alpha = color >> 24;
@@ -1227,9 +1230,7 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
                 dstattr &= ~0xF; // quick way to prevent drawing the shadow under antialiased edges
         }
 
-        interpX.SetX(x);
-
-        s32 z = interpX.InterpolateZ(zl, zr);
+        s32 z = interpX.DepthAt(x, zl, zr);
 
         // if depth test against the topmost pixel fails, test
         // against the pixel underneath
@@ -1243,12 +1244,10 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
                 continue;
         }
 
-        u32 vr = interpX.Interpolate(rl, rr);
-        u32 vg = interpX.Interpolate(gl, gr);
-        u32 vb = interpX.Interpolate(bl, br);
-
-        s16 s = interpX.Interpolate(sl, sr);
-        s16 t = interpX.Interpolate(tl, tr);
+        interpX.PrepareColor(x);
+        u32 vr, vg, vb;
+        s16 s, t;
+        interpX.Pixel(rl, rr, gl, gr, bl, br, sl, sr, tl, tr, vr, vg, vb, s, t);
 
         u32 color = RenderPixel(polygon, vr>>3, vg>>3, vb>>3, s, t);
         u8 alpha = color >> 24;
@@ -1319,9 +1318,7 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
                 dstattr &= ~0xF; // quick way to prevent drawing the shadow under antialiased edges
         }
 
-        interpX.SetX(x);
-
-        s32 z = interpX.InterpolateZ(zl, zr);
+        s32 z = interpX.DepthAt(x, zl, zr);
 
         // if depth test against the topmost pixel fails, test
         // against the pixel underneath
@@ -1335,12 +1332,10 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
                 continue;
         }
 
-        u32 vr = interpX.Interpolate(rl, rr);
-        u32 vg = interpX.Interpolate(gl, gr);
-        u32 vb = interpX.Interpolate(bl, br);
-
-        s16 s = interpX.Interpolate(sl, sr);
-        s16 t = interpX.Interpolate(tl, tr);
+        interpX.PrepareColor(x);
+        u32 vr, vg, vb;
+        s16 s, t;
+        interpX.Pixel(rl, rr, gl, gr, bl, br, sl, sr, tl, tr, vr, vg, vb, s, t);
 
         u32 color = RenderPixel(polygon, vr>>3, vg>>3, vb>>3, s, t);
         u8 alpha = color >> 24;
@@ -1745,6 +1740,10 @@ void SoftRenderer3D::FinishRendering()
 
 void SoftRenderer3D::RenderFrame()
 {
+#ifdef __SYMBIAN32__
+    belle::profile::Timer timer(belle::profile::sample.raster);
+    FrameIdentical = !belle::raster::UpdateTextures() && GPU3D.RenderFrameIdentical;
+#else
     auto textureDirty = GPU.VRAMDirty_Texture.DeriveState(GPU.VRAMMap_Texture, GPU);
     auto texPalDirty = GPU.VRAMDirty_TexPal.DeriveState(GPU.VRAMMap_TexPal, GPU);
 
@@ -1752,6 +1751,7 @@ void SoftRenderer3D::RenderFrame()
     bool texPalChanged = GPU.MakeVRAMFlat_TexPalCoherent(texPalDirty);
 
     FrameIdentical = !(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical;
+#endif
 
     if (RenderThreadRunning.load(std::memory_order_relaxed))
     {
@@ -1760,8 +1760,20 @@ void SoftRenderer3D::RenderFrame()
     }
     else if (!FrameIdentical)
     {
+#ifdef __SYMBIAN32__
+        ++belle::profile::sample.redraw;
+        belle::profile::sample.polygons += GPU3D.RenderNumPolygons;
+        if (belle::raster::Render(&ColorBuffer[FirstPixelOffset], ScanlineWidth)) return;
+#endif
+#ifdef MELONDS_NDS_ONLY
+        GPU3D.Expand();
+#endif
         ClearBuffers();
         RenderPolygons(false, &GPU3D.RenderPolygonRAM[0], GPU3D.RenderNumPolygons);
+#ifdef __SYMBIAN32__
+        ++belle::profile::sample.fallback;
+        belle::raster::UploadSoftware(&ColorBuffer[FirstPixelOffset], ScanlineWidth);
+#endif
     }
 }
 
@@ -1792,6 +1804,9 @@ void SoftRenderer3D::RenderThreadFunc()
         }
         else
         {
+#ifdef MELONDS_NDS_ONLY
+            GPU3D.Expand();
+#endif
             ClearBuffers();
             RenderPolygons(true, &GPU3D.RenderPolygonRAM[0], GPU3D.RenderNumPolygons);
         }
@@ -1822,6 +1837,9 @@ u32* SoftRenderer3D::GetLine(int line)
             Platform::Semaphore_Wait(Sema_ScanlineCount);
     }
 
+#ifdef __SYMBIAN32__
+    belle::raster::EnsurePixels();
+#endif
     u32* rawline = &ColorBuffer[(line * ScanlineWidth) + FirstPixelOffset];
     u16 xpos = GPU3D.RenderXPos;
     if (xpos == 0)
