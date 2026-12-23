@@ -19,6 +19,9 @@
 #ifndef SPU_H
 #define SPU_H
 
+#include <cstring>
+#include <utility>
+
 #include "Savestate.h"
 #include "Platform.h"
 
@@ -98,6 +101,7 @@ public:
     u32 FIFOReadOffset = 0;
     u32 FIFOLevel = 0;
 
+    u32 Fetch(u32 offset) const;
     void FIFO_BufferData();
     template<typename T> T FIFO_ReadData();
 
@@ -135,6 +139,7 @@ public:
     void NextSample_Noise();
 
     template<u32 type> s32 Run(u32 cycles);
+    template<u32 type> void Render(u32* mix, u32 count, u32 cycles);
 
     s32 DoRun(u32 cycles)
     {
@@ -192,6 +197,20 @@ public:
     void FIFO_FlushData();
     template<typename T> void FIFO_WriteData(T val);
 
+#ifdef MELONDS_NDS_ONLY
+    // What the last words written replaced. The FIFO of a channel that plays
+    // the same buffer has read them already.
+    struct { u32* Word; u32 Val; } Before[8] {};
+    u32 BeforePos = 0;
+    // Swaps them with the memory, before and after channels read from it
+    void Exchange()
+    {
+        if (!(Cnt & 0x80)) return;
+        for (auto& it : Before)
+            if (it.Word) std::swap(*it.Word, it.Val);
+    }
+#endif
+
     void SetCnt(u8 val)
     {
         if ((val & 0x80) && !(Cnt & 0x80))
@@ -214,6 +233,9 @@ public:
         FIFOWritePos = 0;
         FIFOWriteOffset = 0;
         FIFOLevel = 0;
+#ifdef MELONDS_NDS_ONLY
+        memset(Before, 0, sizeof(Before));
+#endif
     }
 
     void Run(u32 cycles, s32 sample);
@@ -245,6 +267,23 @@ public:
     void SetApplyBias(bool enable);
 
     void Mix(u32 spucycles);
+#ifndef MELONDS_NDS_ONLY
+    void Touch(u64) {}
+#else
+    void Update(u64 now);
+    // Samples are mixed in blocks. Registers call this before an access. The
+    // sound driver sets up its channels one after the other, so a change may
+    // come up to Quantum samples (half a millisecond) early. This keeps the
+    // blocks from falling apart into single samples.
+    void Touch(u64 now) { if (now >= NextSample + (Quantum - 1) * MixInterval) Update(now); }
+    static constexpr u32 Quantum = 16;
+    void MixSlow(u32 spucycles, s16* output);
+    void MixBlock(s16* output, u32 count);
+    bool Independent(u32 count) const;
+    void Push(const s16* samples, u32 count);
+    static constexpr u32 BlockSize = 64;
+    u64 NextSample = 0;
+#endif
     void BufferAudio();
 
     void TrimOutput();

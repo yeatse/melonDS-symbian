@@ -30,6 +30,7 @@
 
 #define INTERNAL_SAMPLE_RATE 16756991.f
 
+
 namespace melonDS
 {
 using Platform::Log;
@@ -255,6 +256,9 @@ void SPU::Reset()
     Capture[0].Reset();
     Capture[1].Reset();
 
+#ifdef MELONDS_NDS_ONLY
+    NextSample = NDS.SystemTime() + 1024;
+#endif
     NDS.ScheduleEvent(Event_SPU, false, 1024, 0, 0);
 }
 
@@ -410,6 +414,16 @@ void SPUChannel::DoSavestate(Savestate* file)
     file->VarArray(FIFO, sizeof(FIFO));
 }
 
+#ifdef MELONDS_NDS_ONLY
+// Samples are read when they are played. The FIFO of the hardware only
+// decides how early that happens.
+u32 SPUChannel::Fetch(u32 offset) const
+{
+    const u32 addr = SrcAddr + (offset & ~3u);
+    // sound DMA can't read from the ARM7 BIOS
+    return addr < 0x00004000 ? 0 : NDS.ARM7Read32(addr) >> ((offset & 3) * 8);
+}
+#else
 void SPUChannel::FIFO_BufferData()
 {
     u32 totallen = LoopPos + Length;
@@ -465,6 +479,8 @@ T SPUChannel::FIFO_ReadData()
     return ret;
 }
 
+#endif
+
 void SPUChannel::Start()
 {
     Timer = TimerReload;
@@ -485,12 +501,14 @@ void SPUChannel::Start()
     FIFOReadOffset = 0;
     FIFOLevel = 0;
 
+#ifndef MELONDS_NDS_ONLY
     // when starting a channel, buffer data
     if (((Cnt >> 29) & 0x3) != 3)
     {
         FIFO_BufferData();
         FIFO_BufferData();
     }
+#endif
 }
 
 void SPUChannel::NextSample_PCM8()
@@ -512,7 +530,11 @@ void SPUChannel::NextSample_PCM8()
         }
     }
 
+#ifdef MELONDS_NDS_ONLY
+    s8 val = (s8)Fetch(Pos);
+#else
     s8 val = FIFO_ReadData<s8>();
+#endif
     CurSample = val << 8;
 }
 
@@ -535,19 +557,32 @@ void SPUChannel::NextSample_PCM16()
         }
     }
 
+#ifdef MELONDS_NDS_ONLY
+    s16 val = (s16)Fetch(Pos << 1);
+#else
     s16 val = FIFO_ReadData<s16>();
+#endif
     CurSample = val;
 }
 
 void SPUChannel::NextSample_ADPCM()
 {
+#ifdef MELONDS_NDS_ONLY
+    const auto ReadByte = [this] { return (u8)Fetch(Pos >> 1); };
+#else
+    const auto ReadByte = [this] { return FIFO_ReadData<u8>(); };
+#endif
     Pos++;
     if (Pos < 8)
     {
         if (Pos == 0)
         {
             // setup ADPCM
+#ifdef MELONDS_NDS_ONLY
+            u32 header = Fetch(0);
+#else
             u32 header = FIFO_ReadData<u32>();
+#endif
             ADPCMVal = (s32)(s16)(header & 0xFFFF);
             ADPCMIndex = (header >> 16) & 0x7F;
             if (ADPCMIndex > 88) ADPCMIndex = 88;
@@ -567,7 +602,7 @@ void SPUChannel::NextSample_ADPCM()
             Pos = LoopPos<<1;
             ADPCMVal = ADPCMValLoop;
             ADPCMIndex = ADPCMIndexLoop;
-            ADPCMCurByte = FIFO_ReadData<u8>();
+            ADPCMCurByte = ReadByte();
         }
         else if (repeat & 2)
         {
@@ -579,7 +614,7 @@ void SPUChannel::NextSample_ADPCM()
     else
     {
         if (!(Pos & 0x1))
-            ADPCMCurByte = FIFO_ReadData<u8>();
+            ADPCMCurByte = ReadByte();
         else
             ADPCMCurByte >>= 4;
 
@@ -755,6 +790,9 @@ void SPUCaptureUnit::Reset()
 
 void SPUCaptureUnit::DoSavestate(Savestate* file)
 {
+#ifdef MELONDS_NDS_ONLY
+    memset(Before, 0, sizeof(Before));
+#endif
     file->Var8(&Cnt);
     file->Var32(&DstAddr);
     file->Var16(&TimerReload);
@@ -774,6 +812,11 @@ void SPUCaptureUnit::FIFO_FlushData()
 {
     for (u32 i = 0; i < 4; i++)
     {
+#ifdef MELONDS_NDS_ONLY
+        const u32 addr = DstAddr + FIFOWriteOffset;
+        u32* const word = (addr >> 24) == 2 ? (u32*)&NDS.MainRAM[addr & NDS.MainRAMMask & ~3] : nullptr;
+        Before[BeforePos++ & 7] = {word, word ? *word : 0};
+#endif
         NDS.ARM7Write32(DstAddr + FIFOWriteOffset, FIFO[FIFOReadPos]);
         // Calls the NDS or DSi version, depending on the class
 
@@ -856,13 +899,483 @@ void SPUCaptureUnit::Run(u32 cycles, s32 sample)
 }
 
 
+#ifdef MELONDS_NDS_ONLY
+// The block mixer keeps both sides of a sample in one word, at half the
+// scale of the output: left in the low half, right in the high half.
+#ifdef __arm__
+static inline s32 Scale(s32 volume, s32 sample)
+{
+    s32 out;
+    asm("smulwb %0, %1, %2" : "=r"(out) : "r"(volume), "r"(sample));
+    return out;
+}
+static inline u32 Pack(s32 low, s32 high)
+{
+    u32 out;
+    asm("pkhbt %0, %1, %2, lsl #16" : "=r"(out) : "r"(low), "r"(high));
+    return out;
+}
+static inline u32 AddPair(u32 a, u32 b)
+{
+    u32 out;
+    asm("qadd16 %0, %1, %2" : "=r"(out) : "r"(a), "r"(b));
+    return out;
+}
+static inline s32 Saturate(s32 v)
+{
+    s32 out;
+    asm("ssat %0, #16, %1" : "=r"(out) : "r"(v));
+    return out;
+}
+#else
+static inline s32 Saturate(s32 v) { return std::clamp(v, -0x8000, 0x7FFF); }
+static inline s32 Scale(s32 volume, s32 sample) { return ((s64)volume * (s16)sample) >> 16; }
+static inline u32 Pack(s32 low, s32 high) { return (low & 0xFFFF) | ((u32)high << 16); }
+static inline u32 AddPair(u32 a, u32 b)
+{
+    return Pack(Saturate((s16)a + (s16)b), Saturate(((s32)a >> 16) + ((s32)b >> 16)));
+}
+#endif
+
+// Indexed by step * 16 + code: signed difference << 15 | next step
+struct ADPCMSteps
+{
+    u32 Entry[89 * 16];
+    ADPCMSteps()
+    {
+        for (int step = 0; step < 89; step++)
+            for (int n = 0; n < 16; n++)
+            {
+                const s32 val = SPUChannel::ADPCMTable[step];
+                s32 diff = val >> 3;
+                if (n & 1) diff += val >> 2;
+                if (n & 2) diff += val >> 1;
+                if (n & 4) diff += val;
+                if (n & 8) diff = -diff;
+                const int next = std::clamp(step + SPUChannel::ADPCMIndexTable[n & 7], 0, 88);
+                Entry[step * 16 + n] = (u32)diff << 15 | next;
+            }
+    }
+};
+static const ADPCMSteps Steps;
+
+// State of the inner loop, in register order
+struct ADPCMRun
+{
+    u32 Volume; // left in the low half, right in the high half
+    u32* Mix;
+    const u32* Last;
+    u32 Timer, Step, Reload;
+    s32 Pos, Special;
+    const u8* Data;
+    const u32* Table;
+    u32 Entry; // the last one, for the next step
+    s32 Value;
+    u32 Current;
+};
+
+// Mixes until the output is complete, or until the timer has expired and
+// the next position is not an ordinary sample. That one is left to the caller.
+#ifdef __arm__
+__attribute__((naked, noinline)) static void RunADPCM(ADPCMRun&)
+{
+    asm(R"(
+        push {r0, r4-r11, lr}
+        ldm r0, {r0-r12}
+    1:  adds r3, r3, r4
+        bcs 3f
+    2:  ldr lr, [r1]
+        qadd16 lr, lr, r12
+        str lr, [r1], #4
+        cmp r1, r2
+        bne 1b
+        b 5f
+    3:  add r6, r6, #1
+        cmp r6, r7
+        bge 4f
+        ldrb lr, [r8, r6, asr #1]
+        tst r6, #1
+        lsrne lr, lr, #4
+        and lr, lr, #15
+        uxtb r12, r10
+        add r12, r9, r12, lsl #6
+        ldr r10, [r12, lr, lsl #2]
+        add r11, r11, r10, asr #15
+        ssat r11, #16, r11
+        adds r3, r3, r5
+        bcs 3b
+        smulbb r12, r11, r0
+        smulbt lr, r11, r0
+        pkhtb r12, lr, r12, asr #16
+        ldr lr, [r1]
+        qadd16 lr, lr, r12
+        str lr, [r1], #4
+        cmp r1, r2
+        bne 1b
+        b 5f
+    4:  sub r6, r6, #1
+    5:  ldr lr, [sp]
+        stm lr, {r0-r12}
+        pop {r0, r4-r11, pc}
+    )");
+}
+#else
+static void RunADPCM(ADPCMRun& r)
+{
+    do
+    {
+        const u32 sum = r.Timer + r.Step;
+        bool expired = sum < r.Timer;
+        r.Timer = sum;
+        while (expired)
+        {
+            if (r.Pos + 1 >= r.Special) return;
+            r.Pos++;
+            const u32 code = r.Data[r.Pos >> 1] >> ((r.Pos & 1) * 4) & 15;
+            r.Entry = r.Table[(r.Entry & 0xFF) * 16 + code];
+            r.Value = Saturate(r.Value + ((s32)r.Entry >> 15));
+            const u32 restarted = r.Timer + r.Reload;
+            expired = restarted < r.Timer;
+            r.Timer = restarted;
+            r.Current = Pack(r.Value * (s16)r.Volume >> 16, r.Value * ((s32)r.Volume >> 16) >> 16);
+        }
+        *r.Mix = AddPair(*r.Mix, r.Current);
+    }
+    while (++r.Mix != r.Last);
+}
+#endif
+
+template<u32 type>
+void SPUChannel::Render(u32* mix, u32 count, u32 cycles)
+{
+    if ((type < 3) && ((Length+LoopPos) < 16)) return;
+    if (KeyOn)
+    {
+        Start();
+        KeyOn = false;
+    }
+    // Full volume on one side would not fit a signed halfword by one
+    const s32 volumeLeft = std::min((Volume * (128 - Pan)) << VolumeShift >> 3, 0x7FFF);
+    const s32 volumeRight = std::min((Volume * Pan) << VolumeShift >> 3, 0x7FFF);
+    const auto scaled = [=](s32 sample) { return Pack(Scale(volumeLeft, sample), Scale(volumeRight, sample)); };
+    u32 current = scaled(CurSample);
+    const u32* const last = mix + count;
+    // A sample only changes when the channel timer expires. The timer is
+    // kept in the upper half so that this is the carry of the addition.
+    u32 timer = Timer << 16;
+    const u32 step = cycles << 16, reload = (u32)TimerReload << 16;
+
+    const u32 total = LoopPos + Length, start = SrcAddr & NDS.MainRAMMask;
+    if (type < 3 && (SrcAddr >> 24) == 2 && start + total <= NDS.MainRAMMask + 1)
+    {
+        const u8* const data = NDS.MainRAM + start;
+        const s32 scale = type == 0 ? 0 : 1;
+        const s32 end = type == 2 ? total << 1 : total >> scale;
+        const s32 loop = type == 2 ? LoopPos << 1 : LoopPos >> scale;
+        const s32 first = type == 2 ? 8 : 0;
+        s32 pos = Pos, sample = CurSample, value = ADPCMVal;
+        u32 index = ADPCMIndex;
+        // Position that needs more than the next sample
+        const auto next = [&] { return pos < first ? pos + 1 : type == 2 && pos < loop ? loop : end; };
+        s32 special = next();
+        const auto decode = [&]
+        {
+            u32 code = data[pos >> 1];
+            if (pos & 1) code >>= 4;
+            const u32 entry = Steps.Entry[(index & 0xFF) * 16 + (code & 15)];
+            value = Saturate(value + ((s32)entry >> 15));
+            index = entry;
+            sample = value;
+        };
+        bool playing = true;
+        do
+        {
+            bool expired;
+            if (type == 2)
+            {
+                ADPCMRun run {(u32)volumeRight << 16 | volumeLeft, mix, last, timer, step, reload,
+                              pos, special, data, Steps.Entry, index, value, current};
+                RunADPCM(run);
+                if (pos != run.Pos) sample = run.Value;
+                mix = run.Mix;
+                timer = run.Timer;
+                pos = run.Pos;
+                index = run.Entry;
+                value = run.Value;
+                current = run.Current;
+                if (mix == last) break;
+                expired = true;
+            }
+            else
+            {
+                const u32 sum = timer + step;
+                expired = sum < timer;
+                timer = sum;
+            }
+            if (expired)
+            {
+                bool again;
+                do
+                {
+                    const u32 restarted = timer + reload;
+                    again = restarted < timer;
+                    timer = restarted;
+                    pos++;
+                    if (__builtin_expect(pos < special, true))
+                    {
+                        if (type == 0) sample = (s8)data[pos] << 8;
+                        else if (type == 1) sample = *(const s16*)&data[pos << 1];
+                        else decode();
+                        continue;
+                    }
+                    if (pos >= end)
+                    {
+                        const u32 repeat = (Cnt >> 27) & 0x3;
+                        if (repeat & 1)
+                        {
+                            pos = loop;
+                            if (type == 0) sample = (s8)data[pos] << 8;
+                            else if (type == 1) sample = *(const s16*)&data[pos << 1];
+                            else
+                            {
+                                sample = value = ADPCMValLoop;
+                                index = ADPCMIndexLoop;
+                            }
+                        }
+                        else if (repeat & 2)
+                        {
+                            sample = 0;
+                            Cnt &= ~(1<<31);
+                            playing = false;
+                            break;
+                        }
+                    }
+                    else if (type == 2 && pos < 8)
+                    {
+                        if (pos == 0)
+                        {
+                            const u32 header = *(const u32*)data;
+                            value = (s16)header;
+                            index = std::min((header >> 16) & 0x7F, 88u);
+                            ADPCMValLoop = value;
+                            ADPCMIndexLoop = index & 0xFF;
+                        }
+                    }
+                    else if (pos >= first)
+                    {
+                        if (type == 0) sample = (s8)data[pos] << 8;
+                        else if (type == 1) sample = *(const s16*)&data[pos << 1];
+                        else decode();
+                        if (type == 2 && pos == loop)
+                        {
+                            ADPCMValLoop = value;
+                            ADPCMIndexLoop = index & 0xFF;
+                        }
+                    }
+                    special = next();
+                }
+                while (again);
+                if (!playing) break;
+                current = scaled(sample);
+            }
+            *mix = AddPair(*mix, current);
+        }
+        while (++mix != last);
+        Pos = pos;
+        CurSample = sample;
+        if (type == 2)
+        {
+            ADPCMVal = value;
+            ADPCMIndex = index & 0xFF;
+            const u32 code = pos >= 0 ? data[pos >> 1] : 0;
+            ADPCMCurByte = pos & 1 ? code >> 4 : code;
+        }
+        Timer = timer >> 16;
+        return;
+    }
+
+    for (; mix != last; mix++)
+    {
+        const u32 sum = timer + step;
+        bool expired = sum < timer;
+        timer = sum;
+        if (expired)
+        {
+            do
+            {
+                const u32 restarted = timer + reload;
+                expired = restarted < timer;
+                timer = restarted;
+                switch (type)
+                {
+                case 0: NextSample_PCM8(); break;
+                case 1: NextSample_PCM16(); break;
+                case 2: NextSample_ADPCM(); break;
+                case 3: NextSample_PSG(); break;
+                case 4: NextSample_Noise(); break;
+                }
+                if (!(Cnt & (1<<31))) return;
+            }
+            while (expired);
+            current = scaled(CurSample);
+        }
+        *mix = AddPair(*mix, current);
+    }
+    Timer = timer >> 16;
+}
+
+// A channel can play the buffer that a capture unit writes. A block renders
+// the channels first, so they must not need samples of the same block.
+bool SPU::Independent(u32 count) const
+{
+    for (const SPUCaptureUnit& unit : Capture)
+    {
+        if (!(unit.Cnt & (1<<7)) || !unit.Length) continue;
+        for (const SPUChannel& chan : Channels)
+        {
+            const u32 type = (chan.Cnt >> 29) & 0x3;
+            const u32 total = chan.LoopPos + chan.Length;
+            if (!(chan.Cnt & (1<<31)) || type == 3 || chan.SrcAddr >= unit.DstAddr + unit.Length ||
+                unit.DstAddr >= chan.SrcAddr + total)
+                continue;
+            const u32 pos = chan.KeyOn || chan.Pos < 0 ? 0 : type == 0 ? chan.Pos : type == 1 ? chan.Pos << 1 : chan.Pos >> 1;
+            // Usually the channel follows the unit closely and hears the round
+            // before, see Exchange. Farther behind it hears new samples, which
+            // the memory must have by then.
+            const u32 steps = count * (MixInterval >> 1) / (0x10000 - chan.TimerReload) + 1;
+            const u32 reach = (type == 1 ? steps << 1 : steps) + 32;
+            const u32 lead = (unit.DstAddr + unit.Pos + unit.Length - (chan.SrcAddr + pos)) % unit.Length;
+            if (lead > 32 && lead < reach) return false;
+        }
+    }
+    return true;
+}
+
+void SPU::MixBlock(s16* output, u32 count)
+{
+    u32* const mix = (u32*)output;
+    std::fill(mix, mix + count, 0);
+    const u32 cycles = MixInterval >> 1;
+    // Channels 1 and 3 can bypass the mixer and be an output of their own.
+    alignas(4) u32 single[2][BlockSize];
+    const bool split = Cnt & 0x3F00;
+    if (split) memset(single, 0, sizeof(single));
+    for (SPUCaptureUnit& unit : Capture) unit.Exchange();
+    for (int i = 0; i < 16; i++)
+    {
+        SPUChannel& chan = Channels[i];
+        if (!(chan.Cnt & (1<<31))) continue;
+        u32* const to = split && (i == 1 || i == 3) ? single[i >> 1] : mix;
+        switch ((chan.Cnt >> 29) & 0x3)
+        {
+        case 0: chan.Render<0>(to, count, cycles); break;
+        case 1: chan.Render<1>(to, count, cycles); break;
+        case 2: chan.Render<2>(to, count, cycles); break;
+        case 3:
+            if (i >= 14) chan.Render<4>(to, count, cycles);
+            else if (i >= 8) chan.Render<3>(to, count, cycles);
+            break;
+        }
+    }
+    for (SPUCaptureUnit& unit : Capture) unit.Exchange();
+    if (split)
+    {
+        for (int n = 0; n < 2; n++)
+        {
+            if (Cnt & (0x1000 << n)) continue;
+            for (u32 i = 0; i < count; i++) mix[i] = AddPair(mix[i], single[n][i]);
+        }
+    }
+    if (Capture[0].Cnt & (1<<7))
+        for (u32 i = 0; i < count && (Capture[0].Cnt & (1<<7)); i++)
+            Capture[0].Run(cycles, Saturate((s16)mix[i] * 2));
+    if (Capture[1].Cnt & (1<<7))
+        for (u32 i = 0; i < count && (Capture[1].Cnt & (1<<7)); i++)
+            Capture[1].Run(cycles, Saturate(((s32)mix[i] >> 16) * 2));
+    if (Mute)
+    {
+        std::fill(mix, mix + count, 0);
+        return;
+    }
+    if (Cnt & 0x0F00)
+    {
+        const u32 left = (Cnt >> 8) & 0x3, right = (Cnt >> 10) & 0x3;
+        for (u32 i = 0; i < count; i++)
+        {
+            const u32 a = single[0][i], b = single[1][i];
+            const u32 from[4] = {mix[i], a, b, left == 3 || right == 3 ? AddPair(a, b) : 0};
+            mix[i] = (from[left] & 0xFFFF) | (from[right] & 0xFFFF0000);
+        }
+    }
+    const s32 bias = ApplyBias ? (Bias << 6) - 0x8000 : 0, volume = MasterVolume;
+    for (u32 i = 0; i < count; i++)
+    {
+        const u32 pair = mix[i];
+        const s32 l = ((s16)pair * volume >> 6) + bias;
+        const s32 r = (((s32)pair >> 16) * volume >> 6) + bias;
+        mix[i] = Pack(Saturate(l), Saturate(r));
+    }
+}
+
+void SPU::Push(const s16* samples, u32 count)
+{
+    const u32 size = 2 * OutputBufferSize;
+    const u32 used = (OutputBufferWritePos - OutputBufferReadPos) & (size - 1);
+    const u32 words = count * 2, first = std::min(words, size - OutputBufferWritePos);
+    memcpy(OutputBuffer + OutputBufferWritePos, samples, first * sizeof(s16));
+    memcpy(OutputBuffer, samples + first, (words - first) * sizeof(s16));
+    OutputBufferWritePos = (OutputBufferWritePos + words) & (size - 1);
+    // drop the oldest samples instead of the entire buffer
+    if (used + words >= size)
+        OutputBufferReadPos = (OutputBufferWritePos + 2) & (size - 1);
+}
+
+void SPU::Update(u64 now)
+{
+    while (NextSample <= now)
+    {
+        alignas(4) s16 output[BlockSize * 2];
+        const u32 due = u32(std::min<u64>(now - NextSample, 1u << 30)) / MixInterval + 1;
+        u32 count = std::min(due, BlockSize);
+        if (!(Cnt & (1<<15)))
+        {
+            const s16 idle = Mute || !ApplyBias ? 0 : (s16)std::clamp((Bias << 6) - 0x8000, -0x8000, 0x7FFF);
+            std::fill(output, output + count * 2, idle);
+        }
+        else if (Degrade10Bit || Channels[0].InterpType != AudioInterpolation::None || !Independent(count))
+        {
+            for (u32 i = 0; i < count; i++)
+                MixSlow(MixInterval >> 1, output + i * 2);
+        }
+        else
+            MixBlock(output, count);
+        NDS.Mic.Advance(count * (MixInterval & ~1u));
+        Push(output, count);
+        NextSample += count * MixInterval;
+    }
+}
+
+void SPU::Mix(u32)
+{
+    Update(NDS.SystemTime());
+    NDS.ScheduleEvent(Event_SPU, true, MixInterval * BlockSize, 0, 0);
+}
+#endif
+
+#ifdef MELONDS_NDS_ONLY
+void SPU::MixSlow(u32 spucycles, s16* output)
+#else
 void SPU::Mix(u32 spucycles)
+#endif
 {
     s32 left = 0, right = 0;
     s32 leftoutput = 0, rightoutput = 0;
 
     if (Cnt & (1<<15))
     {
+#ifdef MELONDS_NDS_ONLY
+        for (SPUCaptureUnit& unit : Capture) unit.Exchange();
+#endif
         s32 ch0 = Channels[0].DoRun(spucycles);
         s32 ch1 = Channels[1].DoRun(spucycles);
         s32 ch2 = Channels[2].DoRun(spucycles);
@@ -882,6 +1395,9 @@ void SPU::Mix(u32 spucycles)
             s32 channel = chan->DoRun(spucycles);
             chan->PanOutput(channel, left, right);
         }
+#ifdef MELONDS_NDS_ONLY
+        for (SPUCaptureUnit& unit : Capture) unit.Exchange();
+#endif
 
         // sound capture
         // TODO: other sound capture sources, along with their bugs
@@ -977,7 +1493,9 @@ void SPU::Mix(u32 spucycles)
         rightoutput += (Bias << 6) - 0x8000;
     }
 
+#ifndef MELONDS_NDS_ONLY
     s16 output[2];
+#endif
     if (Mute)
     {
         // on the DSi, POWCNT2 bit 0 only disables NITRO mixer output
@@ -990,6 +1508,7 @@ void SPU::Mix(u32 spucycles)
         output[1] = (s16)std::clamp(rightoutput, -0x8000, 0x7FFF);
     }
 
+#ifndef MELONDS_NDS_ONLY
     NDS.Mic.Advance(spucycles << 1);
 
     if (NDS.ConsoleType == 1)
@@ -999,6 +1518,7 @@ void SPU::Mix(u32 spucycles)
         ((DSi&)NDS).I2S.SampleClock(output);
     }
 
+#endif
     // The original DS and DS lite degrade the output from 16 to 10 bit before output
     if (Degrade10Bit)
     {
@@ -1006,6 +1526,7 @@ void SPU::Mix(u32 spucycles)
         output[1] &= 0xFFC0;
     }
 
+#ifndef MELONDS_NDS_ONLY
     BlipTimer += spucycles;
 
     if (output[0] != OutputLastSamples[0])
@@ -1020,10 +1541,14 @@ void SPU::Mix(u32 spucycles)
         BufferAudio();
 
     NDS.ScheduleEvent(Event_SPU, true, MixInterval, 0, MixInterval >> 1);
+#endif
 }
 
 void SPU::BufferAudio()
 {
+#ifdef MELONDS_NDS_ONLY
+    Update(NDS.SystemTime());
+#else
     blip_end_frame(BlipLeft, BlipTimer);
     blip_end_frame(BlipRight, BlipTimer);
     BlipTimer = 0;
@@ -1049,6 +1574,7 @@ void SPU::BufferAudio()
         }
     }
     Platform::Mutex_Unlock(AudioLock);
+#endif
 }
 
 void SPU::TrimOutput()
@@ -1153,6 +1679,15 @@ int SPU::ReadOutput(s16* data, int samples)
         return 0;
     }
 
+#ifdef MELONDS_NDS_ONLY
+    const u32 size = 2 * OutputBufferSize;
+    const u32 words = std::min<u32>(samples * 2, (OutputBufferWritePos - OutputBufferReadPos) & (size - 1));
+    const u32 first = std::min(words, size - OutputBufferReadPos);
+    memcpy(data, OutputBuffer + OutputBufferReadPos, first * sizeof(s16));
+    memcpy(data + first, OutputBuffer, (words - first) * sizeof(s16));
+    OutputBufferReadPos = (OutputBufferReadPos + words) & (size - 1);
+    samples = words / 2;
+#else
     for (int i = 0; i < samples; i++)
     {
         *data++ = OutputBuffer[OutputBufferReadPos++];
@@ -1165,6 +1700,7 @@ int SPU::ReadOutput(s16* data, int samples)
             return i+1;
         }
     }
+#endif
 
     Platform::Mutex_Unlock(AudioLock);
     return samples;

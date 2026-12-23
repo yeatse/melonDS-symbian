@@ -148,7 +148,9 @@ void Mic::FeedBuffer()
 {
     // try to fill 3/4 of the mic buffer, but only take as much as the platform can provide
 
-    int writelen = 3 * (InputBufferSize >> 2);
+    // and leave the latest samples in place for Past
+
+    int writelen = 3 * (InputBufferSize >> 2) - 128;
     while (writelen > 0)
     {
         int thislen = writelen;

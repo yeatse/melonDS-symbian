@@ -47,6 +47,12 @@ public:
 
     void Advance(u32 cycles);
     s16 ReadSample();
+    // What ReadSample would have returned some cycles ago, up to about 90000.
+    s16 Past(u32 cycles) const
+    {
+        if (!OpenMask) return 0;
+        return InputBuffer[(InputBufferReadPos - 1 - cycles / 704) % InputBufferSize];
+    }
 
 private:
     melonDS::NDS& NDS;
