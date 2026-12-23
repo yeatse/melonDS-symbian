@@ -1,0 +1,131 @@
+# Architecture
+
+The DS core, the renderers and the interface share one thread. Only the sound
+driver runs in another, fed through a ring buffer. The core is the one of
+melonDS with a different scheduler, CPU recompiler and renderer.
+
+Timing is no longer cycle-exact with upstream. Compare pictures, sound and the
+progress of a game, never frame checksums against upstream.
+
+## Scheduler (`src/NDS.cpp`)
+
+- Execution is driven by events. Both CPUs run to the next event, or in slices
+  of at most 512 cycles while both are awake. Idle loops and HALT jump to the
+  next event. While the ARM9 sleeps, the ARM7 runs on and hands over at the
+  moment it raises an interrupt for it (`RunSlices`, `ARM9Woken`). Timers the
+  ARM7 starts are handled inside its part of the slice.
+- The LCD does not schedule every HBlank and line. `GPU::NextNotable` returns
+  the next step anybody cares about (VBlank, a line match, HBlank DMA, a
+  capture), and `GPU::Sync` catches up before an access to video memory,
+  palettes, OAM or GPU registers.
+  **New code that changes the picture must call `Sync` first; new code that
+  depends on the time of a line must be known to `NextNotable`.**
+- Some games leave the HBlank interrupt on although its handler only walks an
+  empty list. `quiet.h` tries the handler on a copy. If it would change
+  nothing, the interrupts of the next 32 lines are not delivered, but their
+  time is still charged. Without that, animations run ahead.
+
+## Recompiler (`cpu/`)
+
+`recompiler.h` translates basic blocks of both CPUs to ARMv6 code, and
+`recompiler.cpp` is its runtime. Most guest instructions only get other
+register numbers. The interpreter handles what is rare.
+
+- **Memory.** An access looks up a page table. RAM and TCM are read and written
+  directly; device registers, protected pages and pages with code go through
+  the `Slow` functions. Guards and exits are shared stubs, and an exit is
+  written only when it is first taken.
+- **Changed code.** `jit_pages.h` records which 128-byte sections of a page hold
+  translated code. A write there by a CPU, DMA or a native store drops only the
+  blocks concerned. `jit::generation` grows when the mapping, protection or
+  timing changes, which rebuilds the page tables.
+- **Math unit.** Division and square root registers are laid out as in the
+  device and served by stubs. Results come from a VFP estimate corrected with
+  integers (`math_unit.h`), including division by zero, overflow and wide quotients.
+- **Geometry commands** wait in a buffer until the program touches a related
+  register, VBlank comes near or a DMA starts (`Queue`, `Drain`, `Ordered`).
+  This keeps core code and translated code from evicting each other.
+- **Library functions.** `Recognize` finds functions of the NitroSDK by their
+  code: waking a thread queue, copying and clearing memory, sending geometry.
+  `list_sender.h` takes over `MI_SendGXCommandAsync` and passes a whole display
+  list to `GPU3D::FeedList`; `CardLoop` copies cartridge data. The guest time is
+  still charged. A function that does not match exactly is translated as usual.
+
+Aligned block transfers use `LDM`/`STM` on host memory, and the ARM11 faults if
+an address is not a multiple of four. Arrays of guest memory therefore need an
+explicit `alignas`. EKA2L1 does not notice by default, see
+[Development](development.md#alignment).
+
+## Video (`video/`)
+
+### Rules for shaders
+
+The GPU of the phone has hard limits that the compiler does not report. See
+[Performance](performance.md#limits-of-the-gpu) for the numbers.
+
+- One shader does one thing. Hardware blending puts the layers together.
+- Fetch textures unconditionally and select with arithmetic.
+- Division is not exact, so `mod(8.,8.)` can be nearly 8. Never use `/` or
+  `mod` on whole numbers: multiply by the exact inverse of a power of two
+  (`rem(x,8.,.125)`), or add a margin before `floor`.
+- All programs are created by `guard::Link`, which tries them before use. A bad
+  shader leaves its evidence and ends the process; there is no fallback.
+
+### 3D
+
+Geometry and clipping stay in the core. It takes whole ranges of commands
+(`GPU3D::Feed`), recognizes unchanged lists that were out of view, computes
+light products only when a material or light changes, and transforms vertices
+with hand-written assembly.
+
+`scene.h` draws the polygon list into a 256×192 texture:
+
+- Small textures share an atlas (`atlas.h`), and opaque polygons are sorted by
+  state, which leaves 4 to 6 draws per frame. Translucent ones keep their order.
+- Vertices and indices go once per frame into one of three GL buffers. From
+  plain memory, the driver seems to copy all vertices again at every draw.
+- Edge marking, fog and shadows need depth and polygon ID. Only frames that use
+  them draw the opaque polygons again into an attribute texture. Shadow
+  volumes do not use a stencil.
+- Vertices move by almost half a pixel, so that GL samples where the DS does.
+  W-buffer depth becomes `1 - near / w`, which is linear on the screen.
+
+The picture differs from the DS in a few pixels and has no antialiasing. The
+CPU rasterizer of melonDS still draws frames whose clear plane is a bitmap and
+those that do not fit into memory.
+
+### 2D
+
+`compose.cpp` keeps tiles, palettes and OAM in textures, updates them from the
+dirty flags of video memory, and collects lines with equal registers into a
+batch. `layers.h` has a small shader for each kind of layer, and one with
+windows, mosaic and extended palettes. `Mixer::Compose` draws from back to
+front. The alpha of the target tells whether a pixel is a second target for
+blending, so blending and brightness run in hardware. Layers under an opaque
+one are left out, and an unchanged screen is reused.
+
+Sprite mosaic, BG modes 6 and 7, and direct display of memory are composed line
+by line on the CPU, as upstream does.
+
+Display capture stays on the GPU in two cases: engine A blended with the bank
+it shows (motion trails), and a full-screen capture that the other engine shows
+(3D on both screens). The bank returns to memory when a CPU, a remapping or
+another kind of capture needs it (`ReleaseCapture`).
+
+## Sound
+
+- The mixer works in blocks of 64 samples. Writing a sound register only mixes
+  first when 16 samples are due, so a change can come half a millisecond early.
+  ADPCM is decoded in assembly.
+- The NitroSDK often plays a buffer that a capture unit is still writing.
+  `SPUCaptureUnit::Exchange` lets the channel read what was there before.
+- When a game runs too slowly, `app/stretch.h` stretches the sound without
+  changing its pitch. **Never tie the pitch to the frame rate.** At full speed it
+  only resamples by up to 0.4% against clock drift.
+- The driver gets about 20 ms at a time, more after a gap.
+
+## Storage
+
+The first part of a cartridge with both boot programs (16 MiB at most) stays in
+memory. The rest is read on demand through 64 blocks of 32 KiB. The core and
+the translated code have memory chunks of their own.

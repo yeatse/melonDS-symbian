@@ -1,0 +1,84 @@
+# User guide
+
+## Installation
+
+1. Put your own `.nds` files in a `melonds` folder at the root of any drive,
+   such as `E:\melonds\` or `F:\melonds\` on a memory card. The games of all
+   drives appear in one list. File names do not matter.
+2. Install `melonds.sisx` on any drive. The package is not signed, so the phone
+   has to accept unsigned packages. Its UID is `0xE23D5408`, and it asks for the
+   `UserEnvironment` capability because of the microphone.
+3. Open melonDS. The first start of a new version takes a few seconds longer,
+   because every shader is tried once (see [Problems](#problems)).
+
+The library puts the games you saved last at the top and rescans the folders
+when you return to the program. The cross in the upper right corner exits.
+
+### Titles and covers
+
+A file name with Chinese characters is used as the title. Otherwise the title
+comes from the banner of the cartridge, in English if there is one, and from
+the file name if there is no banner. Chinese text uses the font of the phone;
+`melonds\font.ttf` replaces it where that is missing.
+
+For a cover, place an image next to the game with the same name: `Black.png`,
+`Black.jpg` or `Black.jpeg` for `Black.nds`. It may have up to 4 MiB, 2048
+pixels per side and 2097152 pixels in total. Games without one show the icon
+of the cartridge. Nothing is downloaded.
+
+## Playing
+
+In portrait the upper screen fills the width (360×270). The touch screen below
+it has 288×216 pixels, and the last 154 rows are keys. In landscape the screens
+(320×240 and 160×120) are stacked in the middle with the keys on both sides,
+and the top of the phone points left. The menu switches between the two; the
+picture does not follow the sensor.
+
+- Tap the upper screen to swap the sizes of the screens. Each game remembers it.
+- Where a finger lands decides whether it is the stylus or a key, so a stroke
+  that leaves the touch screen does not press anything.
+- The gap between two of A, B, X and Y presses both. The direction pad has diagonals.
+- The call key opens the menu: continue, turn the picture, show the frame rate,
+  back to the library. A tap outside the menu continues as well.
+- The volume keys set the volume of the game in 10 steps.
+- The microphone records only while a game reads it. An orange dot above the
+  keys shows when it does.
+
+| Phone key | DS |
+| --- | --- |
+| Direction keys | Direction pad |
+| Select key, Enter or 5 | A |
+| 1, 2, 3 | B, X, Y |
+| 4, 6 | L, R |
+| 0 | START |
+| \* or # | SELECT |
+| Call key, soft keys | Menu |
+
+### Saves
+
+Save inside the game. The save lies next to the game under the game code in
+hexadecimal, for example `4a425249.sav` for IRBJ, so move both together. It is
+written every 60 frames after a change, when the game pauses, and at exit,
+always through a temporary file. Versions of a game with the same code share
+one save: make a copy before you switch. A save of the wrong size is refused.
+
+Settings are in `\private\e23d5408\settings.txt` on the drive of the program.
+
+## Problems
+
+Logs go to one `melonds` folder: the one on the drive of the program (unless
+that is C:), otherwise the first one found from E: on, and C: last.
+
+| File | Contents |
+| --- | --- |
+| `log.txt` | GPU driver, benchmarks at the start, then a line every two seconds with the time spent per frame. Older sessions move to `log-old.txt` |
+| `gpu.txt` | Which shaders and drawing stages have worked on this phone |
+| `badshader.txt` | Source and error of a shader the GPU refused |
+
+The driver of the 808 can accept a shader, fail at its first draw, and hang the
+whole phone when more work follows. So each new shader is drawn once before the
+library opens. If one fails, or did not come back the last time, the program
+writes `badshader.txt` and ends, at every start until the shader changes or
+`gpu.txt` is deleted. A GL error during a game saves the game and exits.
+
+To report a problem, copy `log.txt`, `gpu.txt` and, if present, `badshader.txt`.

@@ -19,6 +19,8 @@ The goal is to do things right and fast, akin to blargSNES (but hopefully better
 
 ## How to use
 
+For Nokia 808 PureView on Symbian Belle FP2, see the [Symbian port instructions](symbian/README.md).
+
 Firmware boot (not direct boot) requires a BIOS/firmware dump from an original DS or DS Lite.
 DS firmwares dumped from a DSi or 3DS aren't bootable and only contain configuration data, thus they are only suitable when booting games directly.
 
