@@ -1,0 +1,1620 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "compose.h"
+#include "compare.h"
+#include "../app/display.h"
+#include "../app/profile.h"
+#include "gpu_stats.h"
+#include "raster.h"
+#include "guard.h"
+#include "layers.h"
+#include "GPU.h"
+#include <GLES2/gl2.h>
+#include <e32debug.h>
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <string>
+
+namespace belle::compose {
+using namespace melonDS;
+namespace {
+// All framebuffer textures use DS row zero at the bottom. Work in units of
+// a 512-byte VRAM dirty row so no interpolated 19-bit address is required.
+constexpr char vs[] = R"(
+attribute vec2 pos;
+void main(){gl_Position=vec4(pos,0.,1.);}
+)";
+void InitTexture(GLuint id, int w, int h, GLenum format = GL_RGBA) {
+    glBindTexture(GL_TEXTURE_2D, id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, h == 192 ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    if (h == 192)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, format, GL_UNSIGNED_BYTE, nullptr);
+}
+
+constexpr char objectVS[] = R"(
+attribute vec4 dest, sizeInfo, matrixInfo, imageInfo;
+attribute vec4 attribs;
+varying mediump vec4 bounds,rot,info,flags;
+varying mediump vec2 local;
+void main(){
+    gl_Position=vec4(dest.xy*vec2(1./128.,1./96.)-1.,0.,1.);
+    local=dest.zw;
+    bounds=sizeInfo;rot=matrixInfo;info=imageInfo;flags=attribs;
+}
+)";
+constexpr char objectFS[] = R"(
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying mediump vec4 bounds,rot,info,flags;
+varying mediump vec2 local;
+uniform sampler2D atlas;
+uniform float rowPitch;
+float rem(float x,float n,float r){return x-n*floor(x*r);}
+void main(){
+    vec2 p=floor(local)-bounds.zw;
+    vec2 t=floor(bounds.xy*0.5+vec2(dot(p,rot.xy),dot(p,rot.zw)));
+    if(min(t.x,t.y)<0. || t.x>=bounds.x || t.y>=bounds.y)discard;
+    float unit=info.w;
+    float block=info.x+floor(t.y*.125)*info.z+floor(t.x*.125)*unit;
+    float offset=rem(block,16.,.0625)*32.+rem(t.y,8.,.125)*4.*unit+floor(rem(t.x,8.,.125)*unit*.5);
+    float row=info.y+floor(block*.0625);
+    if(unit>3.) {
+        // Bitmap with info.z bytes per line
+        offset=info.x*32.+t.y*info.z+t.x*2.;
+        row=info.y+floor(offset*.001953125);
+        offset=rem(offset,512.,.001953125);
+    }
+    vec4 tex=floor(texture2D(atlas,vec2((floor(offset*.25)+0.5)*.0078125,(row+0.5)*rowPitch))*255.+0.5);
+    float ch=rem(offset,4.,.25);
+    if(unit>3.) {
+        vec2 c=ch<2.?tex.rg:tex.ba;
+        if(c.y<128.)discard;
+        gl_FragColor=vec4(c,flags.y,flags.z)/255.+.001;
+        return;
+    }
+    float index=ch<1.?tex.r:(ch<2.?tex.g:(ch<3.?tex.b:tex.a));
+    if(unit<1.5)index=rem(t.x,2.,.5)<1.?rem(index,16.,.0625):floor(index*.0625);
+    if(index<0.5)discard;
+    gl_FragColor=vec4(index+flags.x,flags.w,flags.y,flags.z)/255.+.001;
+}
+)";
+
+struct SpriteVertex {
+    float x, y, u, v, w, h, cx, cy, a, b, c, d, block, row, stride, unit, pal, priority, attr, ext;
+};
+
+struct SpriteBatch {
+    GLuint program = 0;
+    GLint pitch = 0;
+    // A tall object may wrap around the 256-line OBJ coordinate space.
+    SpriteVertex points[128 * 12];
+    // Objects that are drawn, then those that form the OBJ window
+    unsigned count = 0, visible = 0;
+    // Priorities that have solid and translucent objects
+    u8 solid = 0, semi = 0;
+    ~SpriteBatch() {
+        if (program)
+            glDeleteProgram(program);
+    }
+    bool Init() {
+        program = guard::Link("sprites", objectVS, objectFS, {"dest", "sizeInfo", "matrixInfo", "imageInfo", "attribs"});
+        if (!program)
+            return false;
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "atlas"), 0);
+        pitch = glGetUniformLocation(program, "rowPitch");
+        return pitch >= 0;
+    }
+    bool Build(const u16 *oam, u32 disp, bool mosaic) {
+        static constexpr int width[] = {8, 16, 8, 8, 16, 32, 8, 8, 32, 32, 16, 8, 64, 64, 32, 8};
+        static constexpr int height[] = {8, 8, 16, 8, 16, 8, 32, 8, 32, 16, 32, 8, 64, 32, 64, 8};
+        count = visible = 0;
+        solid = semi = 0;
+        // Paint back to front. For equal priorities the lowest OAM index wins.
+        for (int prio = 3; prio >= ((disp & 0x8000) ? -1 : 0); --prio) {
+            const bool cutout = prio < 0;
+            if (cutout)
+                visible = count;
+            for (int n = 127; n >= 0; --n) {
+                const u16 *p = oam + 4 * n;
+                int type = (p[0] >> 8) & 3;
+                const int kind = (p[0] >> 10) & 3;
+                if (type == 2 || (kind == 2) != cutout || (!cutout && ((p[2] >> 10) & 3) != prio))
+                    continue;
+                const int shape = (p[0] >> 14) | ((p[1] >> 12) & 12);
+                const int w = width[shape], h = height[shape], bw = w << (type == 3),
+                          bh = h << (type == 3);
+                const int x = s32(u32(p[1]) << 23) >> 23, y = p[0] & 255;
+                if (x <= -bw || (y >= 192 && y + bh <= 256))
+                    continue;
+                if ((p[0] & 0x1000) && mosaic && !cutout)
+                    return false;
+                SpriteVertex v{};
+                v.w = w;
+                v.h = h;
+                v.cx = bw / 2;
+                v.cy = bh / 2;
+                if (type & 1) {
+                    const u16 *r = oam + ((p[1] >> 9) & 31) * 16 + 3;
+                    v.a = s16(r[0]) / 256.f;
+                    v.b = s16(r[4]) / 256.f;
+                    v.c = s16(r[8]) / 256.f;
+                    v.d = s16(r[12]) / 256.f;
+                    // mediump varyings round factors above 8. An object that
+                    // small does not show the difference.
+                } else {
+                    const bool fx = p[1] & 0x1000, fy = p[1] & 0x2000;
+                    v.a = fx ? -1 : 1;
+                    v.d = fy ? -1 : 1;
+                    v.cx -= fx;
+                    v.cy -= fy;
+                }
+                const bool wide = p[0] & 8192, linear = disp & 16;
+                unsigned block = (p[2] & 1023) << (linear ? ((disp >> 20) & 3) : 0);
+                v.block = block & 15;
+                v.row = block >> 4;
+                v.unit = wide ? 2 : 1;
+                v.stride = linear ? w / 8 * v.unit : 32;
+                v.pal = wide ? 0 : ((p[2] >> 8) & 240);
+                v.priority = prio + 12;
+                v.attr = kind == 1 ? 128 : 16;
+                v.ext = wide && (disp >> 31) ? p[2] >> 12 : 16;
+                if (kind == 3) {
+                    if (!(p[2] >> 12) || (disp & 0x60) == 0x60)
+                        continue;
+                    const unsigned tile = p[2] & 1023;
+                    const unsigned bytes = (disp & 0x40)   ? tile << (7 + ((disp >> 22) & 1))
+                                           : (disp & 0x20) ? (tile & 31) << 4 | (tile & 0x3e0) << 7
+                                                           : (tile & 15) << 4 | (tile & 0x3f0) << 7;
+                    v.block = (bytes & 511) / 32.f;
+                    v.row = bytes >> 9;
+                    v.unit = 4;
+                    v.stride = (disp & 0x40) ? w * 2 : (disp & 0x20) ? 512 : 256;
+                    v.attr = 193 + (p[2] >> 12);
+                }
+                if (!cutout)
+                    (v.attr > 127 ? semi : solid) |= 1 << prio;
+                auto quad = [&](int top) {
+                    for (unsigned corner : {0, 1, 2, 2, 1, 3}) {
+                        v.u = (corner & 1) ? bw : 0;
+                        v.v = (corner & 2) ? bh : 0;
+                        v.x = x + v.u;
+                        v.y = top + v.v;
+                        points[count++] = v;
+                    }
+                };
+                if (y < 192)
+                    quad(y);
+                if (y + bh > 256)
+                    quad(y - 256);
+            }
+        }
+        if (!(disp & 0x8000))
+            visible = count;
+        return true;
+    }
+    void Draw(GLuint fb, unsigned height, unsigned first, unsigned total) {
+        glUseProgram(program);
+        glUniform1f(pitch, 1.f / height);
+        gpu_stats::Bind(fb);
+        glViewport(0, 0, 256, 192);
+        glDisable(GL_DITHER);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (total) {
+            for (unsigned i = 0; i < 5; i++) {
+                glEnableVertexAttribArray(i);
+                glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, sizeof(SpriteVertex),
+                                      reinterpret_cast<const u8 *>(points) + i * 4 * sizeof(float));
+            }
+            glDrawArrays(GL_TRIANGLES, first, total);
+            for (unsigned i = 1; i < 5; i++)
+                glDisableVertexAttribArray(i);
+        }
+        ++profile::sample.sprites;
+    }
+};
+
+struct Registers {
+    u32 disp, enable;
+    u16 bg[4], x[4], y[4];
+    u16 blend, brightness;
+    u8 eva, evb, evy;
+    u8 affine; // bits 2 and 3: BG2 and BG3 have a matrix
+    u8 flat;   // those of them with the plain affine format
+    u8 cutout; // layers in the OBJ window
+    u8 mosaic, mosaicSize;
+    s16 offset3D;
+    bool full; // needs the shader with every feature
+    u8 unused;
+    struct Matrix {
+        s32 ox, oy;
+        s16 a, b, c, d;
+    } matrix[2];
+};
+// Everything that decides the window mask of one line
+struct WindowKey {
+    u32 layers, range[2];
+};
+struct Strip {
+    // Tiles, palette, objects, window masks, output, object tiles,
+    // extended palettes, OBJ window
+    GLuint textures[8]{}, fbo = 0, spriteFbo = 0, cutoutFbo = 0;
+    bool gpuObj = false, validObj = false, supported = false;
+    u8 solid = 0, semi = 0; // priorities of the objects drawn on the GPU
+    u32 disp = 0;
+    alignas(8) u16 oam[512], palette[512];
+    unsigned from = 0, to = 0, height = 0;
+    bool fresh = false, used = false, complete = false;
+    bool steady = false; // the last line has no input from the CPU
+    Registers reg{}, retained{};
+    bool reusable = false;
+    u32 sceneRevision = 0;
+    u8 rendered[192]{};
+    u32 obj[192][256];
+    alignas(4) u8 masks[192][256];
+    WindowKey keys[192]{};
+    u32 maskFirst = 192, maskLast = 0; // rows that the texture lacks
+    bool sizedMosaic = false;
+    u32 staleColors[3]{~0u, ~0u, ~0u}; // rows of the extended palettes
+    // Rows of tile memory that the texture lacks, and those for which it is
+    // known whether all of their pixels are opaque when seen as a bitmap
+    u32 staleRows[32]{}, checked[32]{}, opaque[32]{};
+    bool stale = false;
+    u32 colors[512];
+    ~Strip() {
+        if (fbo)
+            glDeleteFramebuffers(1, &fbo);
+        if (spriteFbo)
+            glDeleteFramebuffers(1, &spriteFbo);
+        if (cutoutFbo)
+            glDeleteFramebuffers(1, &cutoutFbo);
+        glDeleteTextures(8, textures);
+    }
+    bool Init(unsigned engine) {
+        height = engine ? 256 : 1024;
+        glGenTextures(8, textures);
+        InitTexture(textures[0], 128, height);
+        InitTexture(textures[1], 256, 2);
+        InitTexture(textures[2], 256, 192);
+        InitTexture(textures[3], 256, 192, GL_LUMINANCE);
+        InitTexture(textures[4], 256, 192);
+        InitTexture(textures[5], 128, engine ? 256 : 512);
+        InitTexture(textures[6], 256, 80);
+        InitTexture(textures[7], 256, 192);
+        glGenFramebuffers(1, &cutoutFbo);
+        gpu_stats::Bind(cutoutFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[7], 0);
+        const GLenum cutout = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glGenFramebuffers(1, &spriteFbo);
+        gpu_stats::Bind(spriteFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[2], 0);
+        GLenum check = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glGenFramebuffers(1, &fbo);
+        gpu_stats::Bind(fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[4], 0);
+        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        gpu_stats::Bind(0);
+        return check == GL_FRAMEBUFFER_COMPLETE && status == GL_FRAMEBUFFER_COMPLETE &&
+               cutout == GL_FRAMEBUFFER_COMPLETE;
+    }
+};
+// Display capture of engine A blended into the VRAM bank that it displays,
+// which games use for motion trails. The bank stays in a texture until the
+// CPU can see it again.
+struct Trail {
+    static constexpr char source[] = R"(
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D now, before;
+uniform vec4 mode;
+void main(){
+    vec2 uv=gl_FragCoord.xy/vec2(256.,192.);
+    vec3 c=floor(texture2D(before,uv).rgb*255.+0.5);
+    if(mode.x==0.) {
+        vec3 a=floor(floor(texture2D(now,uv).rgb*255.+0.5)*0.5);
+        c=2.*min(vec3(31.),floor((a*mode.y+c*0.5*mode.z+8.)*.0625));
+    } else if(mode.x==1.) c+=floor((63.-c)*mode.y*.0625);
+    else c-=floor((c*mode.y+15.)*.0625);
+    gl_FragColor=vec4(c/255.,1.);
+}
+)";
+    // Two images that take turns, and the displayed one with brightness
+    GLuint program = 0, textures[3]{}, fbo[3]{};
+    GLint mode = -1;
+    unsigned current = 0, shown = 0;
+    int bank = -1;           // valid contents
+    bool active = false;     // engine A shows them in this frame
+    bool capture = false;    // and adds its own layers
+    bool pending = false;
+    u32 weights[2]{};
+    u16 brightness = 0;
+    ~Trail() {
+        if (program)
+            glDeleteProgram(program);
+        glDeleteFramebuffers(3, fbo);
+        glDeleteTextures(3, textures);
+    }
+    bool Init() {
+        program = guard::Link("trail", vs, source, {"pos"});
+        if (!program)
+            return false;
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "now"), 0);
+        glUniform1i(glGetUniformLocation(program, "before"), 1);
+        mode = glGetUniformLocation(program, "mode");
+        glGenTextures(3, textures);
+        glGenFramebuffers(3, fbo);
+        bool ok = mode >= 0;
+        for (int i = 0; i < 3; i++) {
+            InitTexture(textures[i], 256, 192);
+            gpu_stats::Bind(fbo[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
+            ok &= glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
+        gpu_stats::Bind(0);
+        return ok && glGetError() == GL_NO_ERROR;
+    }
+    void Load(GPU &gpu, unsigned from) {
+        std::unique_ptr<u32[]> image(new u32[256 * 192]);
+        const u16 *src = reinterpret_cast<const u16 *>(gpu.VRAM[from]);
+        for (unsigned i = 0; i < 256 * 192; i++) {
+            const u32 c = src[i];
+            image[i] = (c & 31) << 1 | (c & 992) << 4 | (c & 31744) << 7 | 0xff000000;
+        }
+        glBindTexture(GL_TEXTURE_2D, textures[current]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, image.get());
+        gpu.VRAMDirty[from].Clear();
+        bank = from;
+    }
+    void Store(GPU &gpu) {
+        const int to = bank;
+        bank = -1;
+        active = pending = false;
+        if (to < 0 || guard::Lost())
+            return;
+        std::unique_ptr<u32[]> image(new u32[256 * 192]);
+        gpu_stats::Bind(fbo[current]);
+        glReadPixels(0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, image.get());
+        gpu_stats::Bind(0);
+        u16 *dst = reinterpret_cast<u16 *>(gpu.VRAM[to]);
+        for (unsigned i = 0; i < 256 * 192; i++) {
+            const u32 c = image[i];
+            dst[i] = (c >> 1 & 31) | (c >> 4 & 992) | (c >> 7 & 31744) | 0x8000;
+        }
+        for (unsigned i = 0; i < 256 * 192 * 2 / VRAMDirtyGranularity; i++)
+            gpu.VRAMDirty[to][i] = true;
+        gpu.PendingLayers = 15;
+    }
+    // Decides at the first line of a frame.
+    void Begin(GPU &gpu) {
+        const auto &q = gpu.GPU2D_A;
+        const u32 d = q.DispCnt, cnt = gpu.CaptureCnt, from = d >> 18 & 3;
+        active = pending = false;
+        capture = gpu.CaptureEnable;
+        bool fits = program && !guard::Lost() && q.Enabled && !q.ForcedBlank && gpu.ScreensEnabled &&
+                    (d >> 16 & 3) == 2 && (gpu.VRAMMap_LCDC & 1 << from) && !(d & 0xe000) && !(q.LayerEnable & 16);
+        if (capture) // whole image, engine A over the displayed bank
+            fits &= (cnt >> 20 & 3) == 3 && (cnt >> 30 & 1) && !(cnt & 0x030c0000) && (cnt >> 16 & 3) == from;
+        else
+            fits &= bank == int(from);
+        if (!fits) {
+            if (bank >= 0)
+                Store(gpu);
+            return;
+        }
+        if (bank >= 0 && bank != int(from))
+            Store(gpu);
+        if (bank < 0 || gpu.VRAMDirty[from].Begin() != gpu.VRAMDirty[from].End())
+            Load(gpu, from);
+        weights[0] = std::min<u32>(cnt & 31, 16);
+        weights[1] = std::min<u32>(cnt >> 8 & 31, 16);
+        brightness = gpu.MasterBrightnessA;
+        active = pending = true;
+    }
+    void Pass(GLuint to, GLuint now, GLuint before, float kind, float a, float b, unsigned rows = 192) {
+        gpu_stats::Bind(to);
+        glViewport(0, 0, 256, rows);
+        glDisable(GL_DITHER);
+        if (rows == 192) {
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        glUseProgram(program);
+        glUniform4f(mode, kind, a, b, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, before);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, now);
+        static constexpr float rect[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, rect);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    // The game left the mode in the middle of a frame. The rows above
+    // have shown the bank, the CPU takes over from here.
+    void Abort(GPU &gpu, GLuint target, unsigned rows) {
+        if (rows && !guard::Lost()) {
+            const unsigned tint = brightness >> 14, level = std::min(16, int(brightness & 31));
+            const bool up = tint == 1;
+            Pass(target, textures[current], textures[current], up ? 1 : 2, up || tint == 2 ? level : 0, 0, rows);
+        }
+        Store(gpu);
+    }
+    // The screen shows the bank as it was before this frame's capture.
+    void Finish(GLuint composed) {
+        if (!pending)
+            return;
+        pending = false;
+        guard::Use use(guard::Feedback);
+        shown = current;
+        const unsigned tint = brightness >> 14, level = std::min(16, int(brightness & 31));
+        if ((tint == 1 || tint == 2) && level) {
+            Pass(fbo[2], textures[current], textures[current], float(tint), float(level), 0);
+            shown = 2;
+        }
+        if (capture) {
+            Pass(fbo[current ^ 1], composed, textures[current], 0, float(weights[0]), float(weights[1]));
+            current ^= 1;
+        }
+    }
+};
+// Full captures of engine A that stay on the GPU. Games show 3D on both
+// screens this way: one bank receives the picture of a frame, while the
+// other engine displays the bank of the frame before as a bitmap. The
+// textures hold the bytes of the VRAM bank, like the tile textures.
+struct Captures {
+    static constexpr char source[] = R"(
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D image;
+uniform float kind;
+float rem(float x,float n,float r){return x-n*floor(x*r);}
+vec2 pack(float x) {
+    vec4 t=floor(texture2D(image,vec2((x+0.5)*.00390625,gl_FragCoord.y/192.))*255.+0.5);
+    float a=1.;
+    if(kind>0.5) {
+        a=kind>1.5 && kind<2.5?t.a:floor(t.a*.125);
+        if(kind>2.5) t.rgb=a>30.5?floor(t.rgb*.25):min(vec3(63.),floor(t.rgb*(63.75/max(t.a,1.))+0.5));
+        else if(kind<1.5) t.rgb=floor(t.rgb*.25);
+    }
+    vec3 c=floor(t.rgb*.5);
+    return vec2(c.r+rem(c.g,8.,.125)*32.,floor(c.g*.125)+c.b*4.+(a>0.?128.:0.));
+}
+void main(){
+    float x=floor(gl_FragCoord.x)*2.;
+    gl_FragColor=vec4(pack(x),pack(x+1.))/255.+.001;
+}
+)";
+    static constexpr unsigned Rows = 192;
+    GLuint program = 0, textures[4]{}, fbo[4]{};
+    GLint kind = -1;
+    u32 held = 0;  // banks whose VRAM is out of date
+    int bank = -1; // destination in this frame
+    bool only3D = false, tinted = false;
+    u16 brightness = 0;
+    ~Captures() {
+        if (program)
+            glDeleteProgram(program);
+        glDeleteFramebuffers(4, fbo);
+        glDeleteTextures(4, textures);
+    }
+    bool Init() {
+        program = guard::Link("capture", vs, source, {"pos"});
+        if (!program)
+            return false;
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "image"), 0);
+        kind = glGetUniformLocation(program, "kind");
+        return kind >= 0 && glGetError() == GL_NO_ERROR;
+    }
+    void Pack(unsigned to, GLuint image, int encoding, unsigned rows) {
+        if (!fbo[to]) {
+            glGenTextures(1, &textures[to]);
+            InitTexture(textures[to], 128, Rows);
+            glGenFramebuffers(1, &fbo[to]);
+            gpu_stats::Bind(fbo[to]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[to], 0);
+        } else
+            gpu_stats::Bind(fbo[to]);
+        glViewport(0, 0, 128, rows);
+        glDisable(GL_DITHER);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(program);
+        glUniform1f(kind, float(encoding));
+        glBindTexture(GL_TEXTURE_2D, image);
+        static constexpr float rect[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, rect);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    // Reads a bank back for the CPU
+    void Store(GPU &gpu, unsigned from, unsigned rows = Rows) {
+        held &= ~(1u << from);
+        if (guard::Lost() || !rows)
+            return;
+        gpu_stats::Bind(fbo[from]);
+        glReadPixels(0, 0, 128, rows, GL_RGBA, GL_UNSIGNED_BYTE, gpu.VRAM[from]);
+        gpu_stats::Bind(0);
+        gpu.VRAMDirty[from].SetRange(0, rows);
+        gpu.PendingLayers = 15;
+        ++profile::sample.reads;
+    }
+};
+struct Mixer {
+    GPU &gpu;
+    Trail trail;
+    Captures captures;
+    layers::Program programs[layers::Kinds][2]; // the second one knows windows, mosaic and extended palettes
+    // Engine B often receives the same map every VBlank. Compare only
+    // dirty rows against the last uploaded image, including remaps.
+    u32 mirror[32768];
+    u32 copied[8]{}; // rows of engine B that differ from it
+    bool mirrored = false;
+    bool swap = false;
+    Strip side[2];
+    SpriteBatch batch;
+    bool hardwareObj = false;
+    u32 fallbackSeen = 0;
+    explicit Mixer(GPU &g) : gpu(g) {}
+    bool Init() {
+        for (unsigned i = 0; i < layers::Kinds; ++i)
+            for (unsigned full = 0; full < 2; ++full)
+                if (!programs[i][full].Init(i, full))
+                    return false;
+        if (!side[0].Init(0) || !side[1].Init(1))
+            return false;
+        hardwareObj = batch.Init();
+        if (glGetError() != GL_NO_ERROR)
+            return false;
+        if (!trail.Init()) {
+            glGetError();
+            glDeleteProgram(trail.program);
+            trail.program = 0;
+        }
+        if (!captures.Init()) {
+            glGetError();
+            glDeleteProgram(captures.program);
+            captures.program = 0;
+        }
+        return true;
+    }
+    // Kind of the shader for a layer other than 3D
+    static unsigned Kind(const Registers &q, unsigned i) {
+        const u16 cnt = q.bg[i];
+        if (!(q.affine & 1 << i))
+            return cnt & 128 ? layers::Text256 : layers::Text16;
+        if (q.flat & 1 << i)
+            return layers::Affine;
+        return !(cnt & 128) ? layers::Extended : cnt & 4 ? layers::Bitmap16 : layers::Bitmap8;
+    }
+    static bool Bit(const u32 *bits, unsigned n) { return bits[n / 32] >> (n & 31) & 1; }
+    // The first row of an unscaled bitmap with a width of 256 pixels and 16
+    // bits each, or -1
+    static int PlainBitmap(const Registers &q, unsigned i) {
+        const u16 cnt = q.bg[i];
+        if (i < 2 || !(q.affine & 1 << i) || Kind(q, i) != layers::Bitmap16 || cnt >> 14 != 1 || (q.mosaic & 1 << i))
+            return -1;
+        const auto &m = q.matrix[i - 2];
+        if (m.a != 256 || m.b || m.c || m.d != 256 || m.ox >> 8 || m.oy < 0)
+            return -1;
+        return ((cnt & 0x1f00) >> 3) + (m.oy >> 8);
+    }
+    // Whether a layer hides everything below it in the rows of the batch.
+    // Films switch between two bitmaps this way.
+    bool Covers(unsigned engine, unsigned i) {
+        auto &s = side[engine];
+        const auto &q = s.reg;
+        const int first = PlainBitmap(q, i);
+        if (first < 0 || (q.disp & 0xe000) || ((q.blend >> 6 & 3) == 1 && (q.blend & 1 << i)))
+            return false;
+        const int skip = q.matrix[i - 2].oy >> 8;
+        if (skip + s.to > 256 || first - skip + 256 > int(s.height) || captures.held)
+            return false;
+        const u8 *mem = engine ? gpu.VRAMFlat_BBG : gpu.VRAMFlat_ABG;
+        for (unsigned row = first + s.from; row < first + s.to; ++row) {
+            if (!Bit(s.checked, row)) {
+                const u32 *p = reinterpret_cast<const u32 *>(mem + 512 * row);
+                u32 all = 0x80008000;
+                for (unsigned x = 0; x < 128 && all == 0x80008000; x += 8)
+                    all &= p[x] & p[x + 1] & p[x + 2] & p[x + 3] & p[x + 4] & p[x + 5] & p[x + 6] & p[x + 7];
+                s.checked[row / 32] |= 1u << (row & 31);
+                s.opaque[row / 32] &= ~(1u << (row & 31));
+                s.opaque[row / 32] |= u32(all == 0x80008000) << (row & 31);
+            }
+            if (!Bit(s.opaque, row))
+                return false;
+        }
+        return true;
+    }
+    // Layers of the batch that something can be seen of
+    unsigned Visible(unsigned engine) {
+        const auto &q = side[engine].reg;
+        const unsigned on = q.enable & 15 & ~(!engine && (q.disp & 8));
+        unsigned seen = q.enable;
+        for (unsigned i = 2; i < 4; ++i) {
+            if (!(on & 1 << i))
+                continue;
+            unsigned below = 0;
+            for (unsigned k = 0; k < 4; ++k)
+                if (k != i && (q.enable & 1 << k) && ((q.bg[k] & 3) > (q.bg[i] & 3) || ((q.bg[k] & 3) == (q.bg[i] & 3) && k > i)))
+                    below |= 1 << k;
+            if (below && Covers(engine, i))
+                seen &= ~below;
+        }
+        return seen;
+    }
+    // Whether the lines of the batch need tile memory that is about to change
+    bool Reads(unsigned engine, const u32 *rows) {
+        const auto &s = side[engine];
+        const auto &q = s.reg;
+        const unsigned shown = Visible(engine);
+        const auto any = [&](unsigned first, unsigned count) {
+            for (unsigned n = 0; n < count; ++n)
+                if (Bit(rows, (first + n) & (s.height - 1)))
+                    return true;
+            return false;
+        };
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!(shown & 1 << i) || (!i && !engine && (q.disp & 8)))
+                continue;
+            const u16 cnt = q.bg[i];
+            const unsigned size = cnt >> 14, kind = Kind(q, i);
+            const unsigned tiles = (((cnt & 60) << 12) + (engine ? 0 : (q.disp & 0x07000000) >> 8)) >> 9;
+            const unsigned map = (((cnt & 0x1f00) << 3) + (engine ? 0 : (q.disp & 0x38000000) >> 11)) >> 9;
+            bool hit;
+            if (const int first = PlainBitmap(q, i); first >= 0 && (q.matrix[i - 2].oy >> 8) + s.to <= 256)
+                hit = any(first + s.from, s.to - s.from);
+            else if (kind == layers::Bitmap8 || kind == layers::Bitmap16) {
+                static constexpr u16 rows8[] = {32, 128, 256, 512};
+                hit = any((cnt & 0x1f00) >> 3, rows8[size] << (kind == layers::Bitmap16));
+            } else if (kind == layers::Affine)
+                hit = any(tiles, 32) || any(map, std::max(1, 1 << (2 * size) >> 1));
+            else if (kind == layers::Extended)
+                hit = any(tiles, 128) || any(map, 1 << (2 * size));
+            else
+                hit = any(tiles, kind == layers::Text256 ? 128 : 64) || any(map, 4 << (size > 0) << (size == 3));
+            if (hit)
+                return true;
+        }
+        return false;
+    }
+    // Composes the rows of a batch in the texture of the engine.
+    void Compose(unsigned engine) {
+        auto &s = side[engine];
+        const auto &q = s.reg;
+        const bool window = q.disp & 0xe000, scene = !engine && (q.enable & 1) && (q.disp & 8);
+        gpu_stats::Bind(s.fbo);
+        glViewport(0, s.from, 256, s.to - s.from);
+        glDisable(GL_DITHER);
+        glDisable(GL_BLEND);
+        const unsigned tint = q.brightness >> 14, level = std::min(16, int(q.brightness & 31));
+        const unsigned mode = q.blend >> 6 & 3, firsts = q.blend & 63, seconds = q.blend >> 8 & 63;
+        const float eva = q.eva / 16.f, evb = q.evb / 16.f, evy = q.evy / 16.f;
+        const bool whole = !s.from && s.to == 192;
+        auto clear = [&](u32 color, bool second) {
+            if (!whole) {
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(0, s.from, 256, s.to - s.from);
+            }
+            glClearColor((color & 63) / 255.f, (color >> 8 & 63) / 255.f, (color >> 16 & 63) / 255.f, second);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (!whole)
+                glDisable(GL_SCISSOR_TEST);
+        };
+        if ((tint == 1 || tint == 2) && level == 16)
+            return clear(tint == 1 ? 0x3f3f3f : 0, false);
+
+        // Textures. Every layer shader uses the same units.
+        u8 solid = 0, semi = 0;
+        if (q.enable & 16) {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, s.textures[2]);
+            if (s.gpuObj) {
+                solid = s.solid;
+                semi = s.semi;
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, s.from, 256, s.to - s.from, GL_RGBA, GL_UNSIGNED_BYTE,
+                                s.obj[s.from]);
+                for (const u32 *p = s.obj[s.from], *end = s.obj[s.to]; p < end; ++p)
+                    if (*p & 0x40000)
+                        (*p >> 31 ? semi : solid) |= 1 << (*p >> 16 & 3);
+            }
+        }
+        if (window) {
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, s.textures[3]);
+            if (s.maskFirst < s.maskLast) {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, s.maskFirst, 256, s.maskLast - s.maskFirst, GL_LUMINANCE,
+                                GL_UNSIGNED_BYTE, s.masks[s.maskFirst]);
+                profile::sample.auxBytes += 256 * (s.maskLast - s.maskFirst);
+                s.maskFirst = 192;
+                s.maskLast = 0;
+            }
+            glActiveTexture(GL_TEXTURE6);
+            glBindTexture(GL_TEXTURE_2D, s.textures[7]);
+        }
+        if (scene) {
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_2D, raster::Texture());
+        }
+        if (q.full) {
+            glActiveTexture(GL_TEXTURE5);
+            glBindTexture(GL_TEXTURE_2D, s.textures[6]);
+        }
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, s.textures[1]);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s.textures[0]);
+        gpu_stats::Bind(s.fbo);
+        static constexpr float rect[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, rect);
+
+        // What is known about the alpha of the target
+        enum { No, Yes, Mixed } below = (seconds & 32) ? Yes : No;
+        enum Blend { None, Constant, Pixel };
+        const float gain = mode == 2 || mode == 3 ? 1 - evy : 1, offset = mode == 2 ? 63 * evy / 255 : 0;
+        const layers::Program *p = nullptr;
+        auto quad = [] { glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); };
+        // Blends the current layer with what is below it, where that is a
+        // second target. The other pixels are replaced.
+        auto paint = [&](Blend blend, bool second, bool bright, float priority) {
+            const float g = bright ? gain : 1, o = bright ? offset : 0;
+            if (blend == None || below == No) {
+                glUniform4f(p->tone, g, o, second, priority);
+                glUniform4f(p->part, 1, 0, 0, 0);
+                quad();
+                return;
+            }
+            const bool pixel = blend == Pixel;
+            auto weighted = [&](float alpha) {
+                glUniform4f(p->tone, pixel ? 1 : eva, 0, alpha, priority);
+                glUniform4f(p->part, pixel ? 0 : 1, pixel, pixel, 0);
+            };
+            glEnable(GL_BLEND);
+            glBlendColor(0, 0, 0, evb);
+            const GLenum rest = pixel ? GL_SRC_ALPHA : GL_CONSTANT_ALPHA;
+            if (below == Yes && (!pixel || second)) {
+                glBlendFuncSeparate(GL_ONE, rest, pixel ? GL_ZERO : GL_ONE, pixel ? GL_ONE : GL_ZERO);
+                weighted(second);
+                quad();
+            } else {
+                // Black out what must not shine through, add both shares,
+                // then the rest of the layer over pixels which do not blend.
+                weighted(0);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+                glBlendFunc(GL_ZERO, GL_DST_ALPHA);
+                quad();
+                glBlendFunc(GL_ONE, rest);
+                quad();
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glBlendFuncSeparate(GL_ONE_MINUS_DST_ALPHA, GL_ONE, GL_ONE, GL_ZERO);
+                glUniform4f(p->tone, pixel ? g : 1 - eva, pixel ? o : 0, second, priority);
+                glUniform4f(p->part, 1, pixel ? -1 : 0, 0, 0);
+                quad();
+            }
+            glDisable(GL_BLEND);
+        };
+        auto select = [&](unsigned kind, bool full) {
+            p = &programs[kind][full];
+            glUseProgram(p->name);
+            if (p->pitch >= 0)
+                glUniform1f(p->pitch, 1.f / s.height);
+        };
+        // Windows switch layers and effects per pixel.
+        auto draw = [&](unsigned layer, Blend blend, bool full, float slot, float mx, float my, float priority = 0) {
+            const bool second = seconds & layer, chosen = firsts & layer;
+            const bool effect = chosen && (mode == 1 ? blend != Pixel : mode != 0);
+            const Blend with = blend == Pixel ? Pixel : effect && mode == 1 ? Constant : None;
+            if (full)
+                glUniform4f(p->extra, slot, mx, my, 0);
+            for (int on = 1; on >= 0; --on) {
+                if (!on && !(window && effect))
+                    break;
+                if (full)
+                    glUniform4f(p->gate, window ? layer : 0, window && effect ? on : -1, q.cutout, q.offset3D);
+                paint(on ? with : blend == Pixel ? Pixel : None, second, on && effect && mode != 1, priority);
+            }
+            if (below != Mixed && second != (below == Yes))
+                below = Mixed;
+        };
+
+        const bool bright = (mode == 2 || mode == 3) && (firsts & 32);
+        u32 backdrop = s.colors[0] & 0x3f3f3f;
+        if (bright && !window) {
+            u32 c = 0;
+            for (int i = 0; i < 24; i += 8) {
+                const int v = backdrop >> i & 63;
+                c |= u32(mode == 2 ? v + (63 - v) * q.evy / 16 : v - (v * q.evy + 7) / 16) << i;
+            }
+            backdrop = c;
+        }
+        clear(backdrop, seconds & 32);
+        if (bright && window) {
+            // The backdrop itself has no window bit. Test the effect bit.
+            select(layers::Flat, true);
+            glUniform4f(p->extra, -1, 1, 1, 0);
+            glUniform4f(p->gate, 32, -1, q.cutout, 0);
+            glUniform4f(p->part, 1, 0, 0, 0);
+            glUniform4f(p->tone, 1, offset, 0, 0);
+            glEnable(GL_BLEND);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+            glBlendColor(0, 0, 0, gain);
+            glBlendFunc(GL_ONE, GL_CONSTANT_ALPHA);
+            quad();
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDisable(GL_BLEND);
+        }
+        const unsigned visible = Visible(engine);
+        for (int priority = 3; priority >= 0; --priority) {
+            for (int i = 3; i >= 0; --i) {
+                const u16 cnt = q.bg[i];
+                if (!(visible & 1 << i) || (cnt & 3) != priority)
+                    continue;
+                if (!i && scene) {
+                    const bool full = window || q.offset3D;
+                    select(layers::Scene, full);
+                    glUniform4f(p->map, raster::Encoding(), 0, 0, 0);
+                    draw(1, Pixel, full, -1, 1, 1);
+                    continue;
+                }
+                const float tiles = (((cnt & 60) << 12) + (engine ? 0 : (q.disp & 0x07000000) >> 8)) >> 9;
+                const float map = (((cnt & 0x1f00) << 3) + (engine ? 0 : (q.disp & 0x38000000) >> 11)) >> 9;
+                const bool matrix = q.affine & 1 << i, plain = q.flat & 1 << i, wide = cnt & 128;
+                const bool mosaic = q.mosaic & 1 << i, colors = (q.disp & 0x40000000) && !plain && matrix != wide;
+                const bool full = window || mosaic || colors;
+                const int slot = i < 2 && (cnt & 0x2000) ? i + 2 : i, size = cnt >> 14;
+                select(Kind(q, i), full);
+                if (matrix) {
+                    const auto &m = q.matrix[i - 2];
+                    static constexpr float k = 1.f / 256;
+                    if (wide && !plain) {
+                        static constexpr int widths[] = {128, 256, 512, 512}, heights[] = {128, 256, 256, 512};
+                        const bool direct = cnt & 4;
+                        glUniform4f(p->map, 0, (cnt & 0x1f00) >> 3, cnt >> 13 & 1, 1 + direct);
+                        glUniform2f(p->bounds, widths[size], heights[size]);
+                    } else {
+                        glUniform4f(p->map, tiles, map, cnt >> 13 & 1, (plain ? 32 : 16) >> size);
+                        glUniform2f(p->bounds, 128 << size, 128 << size);
+                    }
+                    glUniform4f(p->origin, m.ox * k, m.oy * k, m.a * k, m.c * k);
+                    glUniform2f(p->scroll, m.b * k, m.d * k);
+                } else {
+                    glUniform4f(p->map, tiles, map, size & 1 ? 4 : 0, size & 2 ? (size & 1 ? 8 : 4) : 0);
+                    glUniform2f(p->scroll, q.x[i] & 511, q.y[i] & 511);
+                }
+                draw(1 << i, None, full, colors ? 16 + 16 * slot : -1, mosaic ? 1 + (q.mosaicSize & 15) : 1,
+                     mosaic ? 1 + (q.mosaicSize >> 4) : 1);
+            }
+            for (int kind = 0; kind < 2; ++kind) {
+                if (!((kind ? semi : solid) >> priority & 1))
+                    continue;
+                const bool full = window || (q.disp & 0x80000000);
+                select(layers::Objects, full);
+                glUniform4f(p->map, kind, 0, eva, evb);
+                draw(16, kind ? Pixel : None, full, -1, 1, 1, priority);
+            }
+        }
+        if ((tint == 1 || tint == 2) && level) {
+            select(layers::Flat, false);
+            glUniform4f(p->part, 1, 0, 0, 0);
+            glUniform4f(p->tone, 1, tint == 1 ? 63 * level / 16.f / 255 : 0, 0, 0);
+            glEnable(GL_BLEND);
+            glBlendColor(0, 0, 0, 1 - level / 16.f);
+            glBlendFunc(GL_ONE, GL_CONSTANT_ALPHA);
+            quad();
+            glDisable(GL_BLEND);
+        }
+    }
+    void Flush(unsigned engine) {
+        auto &s = side[engine];
+        if (s.from == s.to)
+            return;
+        if (guard::Lost()) {
+            s.from = s.to;
+            return;
+        }
+        UploadTiles(engine);
+        const auto &q = s.reg;
+        bool window = q.disp & 0xe000, sprites = q.enable & 16,
+             scene = !engine && (q.enable & 1) && (q.disp & 8);
+        // A previous result is safe to retain only if the complete
+        // frame has one register state, the GPU inputs are unchanged
+        // and there is no per-line CPU mask or sprite payload.
+        const u32 revision = scene ? raster::Revision() : 0;
+        const bool complete = s.from == 0 && s.to == 192 && (!sprites || s.gpuObj);
+        if (complete && s.reusable && revision == s.sceneRevision &&
+            EqualWords(q, s.retained)) {
+            ++profile::sample.reusedBatches;
+            profile::sample.reusedRows += 192;
+            profile::sample.lines2D += 192;
+            s.from = s.to;
+            return;
+        }
+        s.reusable = complete;
+        if (complete) {
+            s.retained = q;
+            s.sceneRevision = revision;
+        }
+        if (sprites && !s.gpuObj)
+            profile::sample.auxBytes += 1024 * (s.to - s.from);
+        guard::Use use(guard::Mixer);
+        Compose(engine);
+        ++profile::sample.batches;
+        profile::sample.lines2D += s.to - s.from;
+        s.from = s.to;
+    }
+
+    // Finds the captured bank behind a row of a 128 KiB area. Its bytes
+    // are only on the GPU.
+    int HeldRow(const u32 *map, unsigned row) const {
+        const u32 mask = map[row / 32] & captures.held;
+        return mask && (row & 255) < Captures::Rows ? __builtin_ctz(mask) : -1;
+    }
+    // A bank that shares its place with another one needs the CPU.
+    bool Separate(const u32 *map, unsigned pages) {
+        if (!captures.held)
+            return true;
+        bool all = true;
+        for (unsigned i = 0; i < pages; ++i)
+            if (const u32 mask = map[i] & captures.held; mask && (map[i] & (map[i] - 1))) {
+                captures.Store(gpu, __builtin_ctz(mask));
+                all = false;
+            }
+        return all;
+    }
+    // Copies captured rows into the bound texture and hands the others to
+    // the CPU upload.
+    template <typename F> void Split(const u32 *map, unsigned start, unsigned end, F &&cpu, unsigned *mark = nullptr) {
+        if (!captures.held)
+            return cpu(start, end);
+        while (start < end) {
+            const int bank = HeldRow(map, start);
+            unsigned stop = start + 1;
+            while (stop < end && HeldRow(map, stop) == bank && (bank < 0 || (stop & 255)))
+                ++stop;
+            if (bank < 0)
+                cpu(start, stop);
+            else {
+                gpu_stats::Bind(captures.fbo[bank]);
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 0, start & 255, 128, stop - start);
+                if (mark)
+                    for (unsigned i = start; i < stop; ++i)
+                        mark[i / 32] |= 1u << (i & 31);
+            }
+            start = stop;
+        }
+    }
+    // The bank that receives the display capture of this frame
+    void BeginCapture() {
+        captures.bank = -1;
+        captures.tinted = false;
+        if (!gpu.CaptureEnable || trail.active)
+            return;
+        const u32 cnt = gpu.CaptureCnt, to = cnt >> 16 & 3;
+        captures.only3D = cnt >> 24 & 1;
+        captures.brightness = captures.only3D ? 0 : gpu.MasterBrightnessA;
+        // Engine A or 3D alone, the whole screen, from the start of a bank
+        if (captures.program && !guard::Lost() && !(cnt & 0x600c0000) && (cnt >> 20 & 3) == 3 &&
+            (gpu.VRAMMap_LCDC & 1 << to) &&
+            (captures.only3D ? raster::Target() && !gpu.GPU3D.RenderXPos && !gpu.GPU3D.AbortFrame
+                             : !captures.brightness || trail.program))
+            captures.bank = to;
+        else if (captures.held & 1 << to)
+            captures.Store(gpu, to);
+    }
+    // Master brightness follows the capture.
+    void Tint(unsigned rows) {
+        const unsigned kind = captures.brightness >> 14, level = std::min(16, int(captures.brightness & 31));
+        if ((kind != 1 && kind != 2) || !level)
+            return;
+        guard::Use use(guard::Feedback);
+        const GLuint image = side[0].textures[4];
+        trail.Pass(trail.fbo[2], image, image, float(kind), float(level), 0, rows);
+        captures.tinted = true;
+    }
+    // The CPU takes over at a row in the middle of a frame.
+    void AbortCapture(unsigned rows) {
+        const int to = captures.bank;
+        captures.bank = -1;
+        captures.held &= ~(1u << to);
+        if (!rows || guard::Lost())
+            return;
+        captures.Pack(to, side[0].textures[4], 0, rows);
+        captures.Store(gpu, to, rows);
+        Tint(rows);
+        if (captures.tinted) {
+            gpu_stats::Bind(trail.fbo[2]);
+            glBindTexture(GL_TEXTURE_2D, side[0].textures[4]);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 256, rows);
+            captures.tinted = false;
+        }
+    }
+    void FinishCapture() {
+        const int to = captures.bank;
+        if (to < 0 || guard::Lost())
+            return;
+        if (!captures.only3D && side[0].to != 192)
+            return AbortCapture(side[0].to);
+        captures.bank = -1;
+        guard::Use use(guard::Capture);
+        const bool scene = captures.only3D;
+        captures.Pack(to, scene ? raster::Texture() : side[0].textures[4], scene ? 1 + raster::Encoding() : 0,
+                      Captures::Rows);
+        captures.held |= 1u << to;
+        gpu.VRAMDirty[to].SetRange(0, Captures::Rows);
+        gpu.PendingLayers = 15;
+        Tint(192);
+    }
+    // The CPU renders a line of this engine from VRAM.
+    void Reclaim(unsigned engine) {
+        if (!captures.held)
+            return;
+        u32 used = 0;
+        if (engine) {
+            for (unsigned i = 0; i < 8; ++i)
+                used |= gpu.VRAMMap_BBG[i] | gpu.VRAMMap_BOBJ[i];
+        } else {
+            for (unsigned i = 0; i < 32; ++i)
+                used |= gpu.VRAMMap_ABG[i] | gpu.VRAMMap_AOBJ[i / 2];
+            if ((gpu.GPU2D_A.DispCnt >> 16 & 3) == 2)
+                used |= 1u << (gpu.GPU2D_A.DispCnt >> 18 & 3);
+        }
+        for (used &= captures.held; used; used &= used - 1)
+            captures.Store(gpu, __builtin_ctz(used));
+    }
+    // Window mask of a line. True if the texture needs the row again.
+    bool Windows(unsigned e, unsigned y, const u8 *window) {
+        auto &s = side[e];
+        auto &q = e ? gpu.GPU2D_B : gpu.GPU2D_A;
+        const u32 d = q.DispCnt;
+        WindowKey key{};
+        if (window)
+            q.CalculateWindowMask(s.masks[y], window);
+        else {
+            // The horizontal state flips at the first and at the second
+            // coordinate and stays for the next line.
+            const auto range = [](u8 &active, const u8 *x) {
+                const u32 k = (active & 1) ? 1u << 24 | u32(active & 2) << 15 | x[1] << 8 | x[0] : 0;
+                active = (active & 1) | (x[0] > x[1] ? 2 : 0);
+                return k;
+            };
+            key.layers = (q.WinCnt[0] & 63) | (q.WinCnt[1] & 63) << 8 | (q.WinCnt[2] & 63) << 16 |
+                         ((d & 0x8000) ? 1u << 23 : 0) | 1u << 31;
+            if (d & 0x2000)
+                key.range[0] = range(q.Win0Active, q.Win0Coords);
+            if (d & 0x4000)
+                key.range[1] = range(q.Win1Active, q.Win1Coords);
+            if (EqualWords(key, s.keys[y]))
+                return false;
+            u8 *out = s.masks[y];
+            memset(out, key.layers >> 16 & 255, 256);
+            for (int i = 1; i >= 0; --i) {
+                const u32 k = key.range[i];
+                if (!k)
+                    continue;
+                const u32 x1 = k & 255, x2 = k >> 8 & 255, on = k >> 16 & 2;
+                const u8 layers = key.layers >> (8 * i);
+                if (x1 < x2) {
+                    if (on)
+                        memset(out, layers & 63, x1);
+                    memset(out + x1, layers & 63, x2 - x1);
+                } else {
+                    if (on)
+                        memset(out, layers & 63, x2);
+                    if (x1 > x2)
+                        memset(out + x1, layers & 63, 256 - x1);
+                }
+            }
+        }
+        s.keys[y] = key;
+        s.maskFirst = std::min(s.maskFirst, y);
+        s.maskLast = std::max(s.maskLast, y + 1);
+        s.reusable = false;
+        return true;
+    }
+    template <typename B, typename O> void Colors(Strip &s, B &&bg, O &&obj) {
+        for (auto i = bg.Begin(); i != bg.End(); i++)
+            s.staleColors[(16 + *i) / 32] |= 1u << ((16 + *i) & 31);
+        for (auto i = obj.Begin(); i != obj.End(); i++)
+            s.staleColors[0] |= 1u << *i;
+    }
+    void UploadColors(unsigned e) {
+        auto &s = side[e];
+        if (!(s.staleColors[0] | s.staleColors[1] | (s.staleColors[2] & 0xffff)))
+            return;
+        Flush(e);
+        s.reusable = false;
+        const u16 *bg = reinterpret_cast<const u16 *>(e ? gpu.VRAMFlat_BBGExtPal : gpu.VRAMFlat_ABGExtPal);
+        const u16 *obj = reinterpret_cast<const u16 *>(e ? gpu.VRAMFlat_BOBJExtPal : gpu.VRAMFlat_AOBJExtPal);
+        glBindTexture(GL_TEXTURE_2D, s.textures[6]);
+        u32 row[256];
+        for (unsigned i = 0; i < 80; ++i) {
+            if (!(s.staleColors[i / 32] >> (i & 31) & 1))
+                continue;
+            const u16 *from = i < 16 ? obj + 256 * i : bg + 256 * (i - 16);
+            for (unsigned x = 0; x < 256; ++x) {
+                const u32 c = from[x];
+                row[x] = (c & 31) << 1 | (c & 992) << 4 | (c & 31744) << 7 | 0xff000000;
+            }
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, i, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+            profile::sample.auxBytes += 1024;
+        }
+        memset(s.staleColors, 0, sizeof(s.staleColors));
+    }
+
+    // Takes over changes of tile memory. A batch only ends here if one of its
+    // lines needs the former contents.
+    template <unsigned N, typename F>
+    void Tiles(unsigned engine, NonStupidBitField<N> &dirty, F &&flatten) {
+        static_assert(sizeof(dirty) == N / 8);
+        auto &s = side[engine];
+        const u32 *rows = reinterpret_cast<const u32 *>(&dirty);
+        u32 any = 0;
+        for (unsigned i = 0; i < N / 32; ++i)
+            any |= rows[i];
+        if (s.from != s.to && any && (captures.held || Reads(engine, rows)))
+            Flush(engine);
+        if (!flatten() && s.fresh)
+            return;
+        for (unsigned i = 0; i < N / 32; ++i) {
+            s.staleRows[i] |= s.fresh ? rows[i] : ~0u;
+            s.checked[i] &= ~s.staleRows[i];
+        }
+        s.stale = true;
+        if (captures.held) {
+            Flush(engine);
+            UploadTiles(engine);
+        }
+    }
+    void UploadTiles(unsigned engine) {
+        auto &s = side[engine];
+        if (!s.stale)
+            return;
+        s.stale = false;
+        const u32 *map = engine ? gpu.VRAMMap_BBG : gpu.VRAMMap_ABG;
+        const u8 *mem = engine ? gpu.VRAMFlat_BBG : gpu.VRAMFlat_ABG;
+        bool bound = false, captured = false;
+        for (u32 rows : copied)
+            captured |= rows != 0;
+        auto bind = [&] {
+            if (!bound) {
+                s.reusable = false;
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, s.textures[0]);
+                bound = true;
+            }
+        };
+        auto cpu = [&](unsigned start, unsigned end) {
+            if (engine) {
+                u32 *old = mirror + 128 * start;
+                bool same = mirrored && EqualPixels(old, mem + 512 * start, 128 * (end - start));
+                for (unsigned i = start; i < end && captured; ++i) {
+                    same &= !(copied[i / 32] >> (i & 31) & 1);
+                    copied[i / 32] &= ~(1u << (i & 31));
+                }
+                if (same)
+                    return;
+                memcpy(old, mem + 512 * start, 512 * (end - start));
+            }
+            bind();
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 128, end - start, GL_RGBA, GL_UNSIGNED_BYTE,
+                            mem + 512 * start);
+            profile::sample.bgBytes += 512 * (end - start);
+            profile::sample.tileRows += end - start;
+        };
+        for (unsigned row = 0; row < s.height;) {
+            if (!(row & 31) && !s.staleRows[row / 32]) {
+                row += 32;
+                continue;
+            }
+            if (!Bit(s.staleRows, row)) {
+                ++row;
+                continue;
+            }
+            // Small gaps are cheaper than another call.
+            unsigned end = row + 1;
+            for (unsigned next = end; next < s.height && next <= end + 2; ++next)
+                if (Bit(s.staleRows, next))
+                    end = next + 1;
+            if (captures.held) {
+                bind();
+                Split(map, row, end, cpu, engine ? copied : nullptr);
+            } else
+                cpu(row, end);
+            row = end;
+        }
+        memset(s.staleRows, 0, sizeof(s.staleRows));
+        if (engine)
+            mirrored = true;
+    }
+
+    bool Sprites(unsigned e, int first, int last) {
+        auto &s = side[e];
+        auto &q = e ? gpu.GPU2D_B : gpu.GPU2D_A;
+        const u32 d = q.DispCnt;
+        const u16 *oam = reinterpret_cast<const u16 *>(gpu.OAM + 1024 * e);
+        auto soft = [&] {
+            if (s.gpuObj)
+                Flush(e);
+            if (s.gpuObj)
+                s.reusable = false;
+            s.gpuObj = s.validObj = false;
+            return false;
+        };
+        if (guard::Lost() || !hardwareObj || !q.OBJEnable || !gpu.ScreensEnabled ||
+            ((d >> 16) & 3) != 1 ||
+            (!e && (d & 8) && (q.LayerEnable & 1) && !raster::Target()))
+            return soft();
+        if (first >= 0 && !Separate(e ? gpu.VRAMMap_BOBJ : gpu.VRAMMap_AOBJ, e ? 8 : 16))
+            return soft();
+        const u32 mask = 1 << e;
+        const bool mosaic = q.OBJMosaicSize[0] | q.OBJMosaicSize[1];
+        bool update = ((s.disp ^ d) & 0x80708070) || !s.validObj || s.sizedMosaic != mosaic;
+        if (!update && (gpu.OAMDirty & mask))
+            update = !EqualPixels(oam, s.oam, 256);
+        gpu.OAMDirty &= ~mask;
+        if (!update && first < 0)
+            return s.gpuObj;
+        if (!update && !s.supported)
+            return false;
+        Flush(e);
+        if (update) {
+            memcpy(s.oam, oam, 1024);
+            s.disp = d;
+            s.sizedMosaic = mosaic;
+            s.supported = batch.Build(s.oam, d, mosaic);
+            if (!s.supported) {
+                s.gpuObj = false;
+                s.validObj = true;
+                return false;
+            }
+        } else
+            batch.Build(s.oam, s.disp, s.sizedMosaic);
+        glBindTexture(GL_TEXTURE_2D, s.textures[5]);
+        const int height = e ? 256 : 512;
+        const u8 *data = e ? gpu.VRAMFlat_BOBJ : gpu.VRAMFlat_AOBJ;
+        if (!s.gpuObj) {
+            first = 0;
+            last = height - 1;
+        }
+        if (first >= 0) {
+            Split(e ? gpu.VRAMMap_BOBJ : gpu.VRAMMap_AOBJ, first, last + 1, [&](unsigned from, unsigned to) {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, from, 128, to - from, GL_RGBA, GL_UNSIGNED_BYTE,
+                                data + from * 512);
+                profile::sample.objBytes += 512 * (to - from);
+                profile::sample.tileRows += to - from;
+            });
+        }
+        s.reusable = false;
+        {
+            guard::Use use(guard::Sprites);
+            batch.Draw(s.spriteFbo, height, 0, batch.visible);
+            if (s.disp & 0x8000)
+                batch.Draw(s.cutoutFbo, height, batch.visible, batch.count - batch.visible);
+        }
+        s.solid = batch.solid;
+        s.semi = batch.semi;
+        s.validObj = s.gpuObj = true;
+        return true;
+    }
+    bool Line(unsigned e, unsigned y, const u32 *obj, const u8 *window) {
+        auto &s = side[e];
+        auto &q = e ? gpu.GPU2D_B : gpu.GPU2D_A;
+        if (!e && !y) {
+            if (captures.held & 1u << (q.DispCnt >> 18 & 3) && (q.DispCnt >> 16 & 3) == 2)
+                Reclaim(0);
+            trail.Begin(gpu);
+            BeginCapture();
+        }
+        const bool feeding = !e && trail.active;
+        const u32 d = q.DispCnt, layer = q.LayerEnable;
+        const bool bg3 = !e && (layer & 1) && (d & 8);
+        const u32 mode = d & 7;
+        static constexpr u8 matrices[] = {0, 8, 12, 8, 12, 12, 0, 0}, plain[] = {0, 8, 12, 0, 4, 0, 0, 0};
+        const unsigned ext = layer & matrices[mode], flat = layer & plain[mode];
+        const bool grabbing = !e && captures.bank >= 0;
+        // Extended affine calculations must preserve the 8.8 fractional
+        // bits up to the final floor, even when the reference wraps.
+        // Device writes and display capture must see CPU pixels in time for DMA.
+        bool ok = y < 192 && y == gpu.VCount && swap == gpu.ScreenSwap && gpu.ScreensEnabled &&
+                  (e || !gpu.CaptureEnable || feeding || grabbing) && q.Enabled && !q.ForcedBlank &&
+                  ((d >> 16) & 3) == (feeding ? 2 : 1) &&
+                  mode < 6 && (s.gpuObj || !(layer & 16) || !q.OBJMosaicSize[0]) &&
+                  (!bg3 || (raster::Target() && !gpu.GPU3D.AbortFrame));
+        bool full = flat || (bg3 && gpu.GPU3D.RenderXPos) || ((d & 0x80000000) && (layer & 16)) ||
+                    ((d & 0x8000) && s.gpuObj);
+        unsigned mosaic = 0;
+        for (unsigned i = 0; i < 4; i++) {
+            if (!(layer & (1 << i)) || (!i && bg3))
+                continue;
+            // Extended palettes apply to 256-color text and to extended
+            // tile maps. Bitmaps and 16-color text ignore the enable bit.
+            const bool tiles = ext & (1 << i) ? !(q.BGCnt[i] & 128) : q.BGCnt[i] & 128;
+            full |= (d & 0x40000000) && tiles && !(flat & (1 << i));
+            if ((q.BGCnt[i] & 64) && (q.BGMosaicSize[0] | q.BGMosaicSize[1])) {
+                mosaic |= 1 << i;
+                full = true;
+            }
+        }
+        if (!ok) {
+            Flush(e);
+            if (grabbing && !captures.only3D)
+                AbortCapture(y);
+            Reclaim(e);
+            memset(s.staleColors, 255, sizeof(s.staleColors));
+            if (feeding)
+                trail.Abort(gpu, s.fbo, y);
+            const unsigned why =
+                gpu.CaptureEnable                                                            ? 0
+                : !q.Enabled || q.ForcedBlank || !gpu.ScreensEnabled                         ? 1
+                : y != gpu.VCount || swap != gpu.ScreenSwap                                  ? 2
+                : bg3 && (!raster::Target() || gpu.GPU3D.AbortFrame) ? 3
+                : ((d >> 16) & 3) != 1 || mode > 5                                           ? 4
+                                                                                             : 5;
+            ++profile::sample.reason2D[why];
+            // One line per cause and per BG mode and display source.
+            const u32 seen = 1u << (why == 4 ? 8 + (d & 7) + ((d >> 16) & 1) * 8 : why);
+            if (!(fallbackSeen & seen)) {
+                fallbackSeen |= seen;
+                RDebug::Printf("melonDS cpu2d reason=%u f=%u e=%u y=%u disp=%x layers=%x", why,
+                               profile::frame, e, y, d, layer);
+            }
+            s.fresh = s.reusable = s.steady = false;
+            return false;
+        }
+        s.steady = !(layer & 16) || s.gpuObj;
+        Registers next{};
+        next.disp = d;
+        next.enable = layer;
+        memcpy(next.bg, q.BGCnt, 8);
+        memcpy(next.x, q.BGXPos, 8);
+        memcpy(next.y, q.BGYPos, 8);
+        next.blend = q.BlendCnt;
+        next.eva = q.EVA;
+        next.evb = q.EVB;
+        next.evy = q.EVY;
+        next.brightness = e                                             ? gpu.MasterBrightnessB
+                          : feeding || (grabbing && !captures.only3D) ? 0
+                                                                      : gpu.MasterBrightnessA;
+        next.affine = ext;
+        next.flat = flat;
+        next.full = full;
+        next.cutout = q.WinCnt[3] & 63;
+        next.mosaic = mosaic;
+        next.mosaicSize = mosaic ? q.BGMosaicSize[0] | q.BGMosaicSize[1] << 4 : 0;
+        next.offset3D = bg3 ? s16(gpu.GPU3D.RenderXPos << 7) >> 7 : 0;
+        for (unsigned i = 2; i < 4; ++i) {
+            if (!(ext & (1 << i)))
+                continue;
+            auto &m = next.matrix[i - 2];
+            m.a = q.BGRotA[i - 2];
+            m.b = q.BGRotB[i - 2];
+            m.c = q.BGRotC[i - 2];
+            m.d = q.BGRotD[i - 2];
+            // With mosaic the reference point stays at the first line.
+            const int row = (q.BGCnt[i] & 64) ? int(q.BGMosaicLine) : int(y);
+            m.ox = q.BGXRefInternal[i - 2] - row * m.b;
+            m.oy = q.BGYRefInternal[i - 2] - row * m.d;
+            if (q.BGCnt[i] & 0x2000) {
+                // All bitmap dimensions divide the corresponding tile extent.
+                const s32 range = (128 << (q.BGCnt[i] >> 14)) * 256;
+                m.ox &= range - 1;
+                m.oy &= range - 1;
+            }
+        }
+        if (s.to != y || !EqualWords(s.reg, next))
+            Flush(e);
+        if (!s.fresh || (gpu.PendingLayers & (1u << e))) {
+            if (e)
+                Separate(gpu.VRAMMap_BBG, 8);
+            else
+                Separate(gpu.VRAMMap_ABG, 32);
+            gpu.PendingLayers &= ~(1u << e);
+            if (!e) {
+                auto bg = gpu.VRAMDirty_ABGExtPal.DeriveState(gpu.VRAMMap_ABGExtPal, gpu);
+                auto obj = gpu.VRAMDirty_AOBJExtPal.DeriveState(&gpu.VRAMMap_AOBJExtPal, gpu);
+                gpu.MakeVRAMFlat_ABGExtPalCoherent(bg);
+                gpu.MakeVRAMFlat_AOBJExtPalCoherent(obj);
+                Colors(s, bg, obj);
+                auto dirty = gpu.VRAMDirty_ABG.DeriveState(gpu.VRAMMap_ABG, gpu);
+                Tiles(e, dirty, [&] { return gpu.MakeVRAMFlat_ABGCoherent(dirty); });
+            } else {
+                auto bg = gpu.VRAMDirty_BBGExtPal.DeriveState(gpu.VRAMMap_BBGExtPal, gpu);
+                auto obj = gpu.VRAMDirty_BOBJExtPal.DeriveState(&gpu.VRAMMap_BOBJExtPal, gpu);
+                gpu.MakeVRAMFlat_BBGExtPalCoherent(bg);
+                gpu.MakeVRAMFlat_BOBJExtPalCoherent(obj);
+                Colors(s, bg, obj);
+                auto dirty = gpu.VRAMDirty_BBG.DeriveState(gpu.VRAMMap_BBG, gpu);
+                Tiles(e, dirty, [&] { return gpu.MakeVRAMFlat_BBGCoherent(dirty); });
+            }
+        }
+        const u32 mask = e ? 0xcc : 0x33;
+        const u16 *pal = reinterpret_cast<const u16 *>(gpu.Palette + e * 1024);
+        if (!s.fresh || ((gpu.PaletteDirty & mask) && !EqualPixels(pal, s.palette, 256))) {
+            Flush(e);
+            s.reusable = false;
+            profile::sample.auxBytes += 2048;
+            memcpy(s.palette, pal, sizeof(s.palette));
+            for (unsigned i = 0; i < 512; ++i) {
+                const u32 c = pal[i];
+                s.colors[i] = ((c & 31) << 1) | ((c & 992) << 4) | ((c & 31744) << 7) |
+                              ((c & 32768) >> 7) | 0xff000000;
+            }
+            glBindTexture(GL_TEXTURE_2D, s.textures[1]);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 2, GL_RGBA, GL_UNSIGNED_BYTE, s.colors);
+        }
+        gpu.PaletteDirty &= ~mask;
+        if (full)
+            UploadColors(e);
+        if ((layer & 16) && !s.gpuObj)
+            memcpy(s.obj[y], obj, 1024);
+        // The shader applies OBJ windows that are drawn on the GPU.
+        if (d & 0xe000)
+            Windows(e, y, (d & 0x8000) && !s.gpuObj ? window : nullptr);
+        if (s.from == s.to) {
+            s.from = y;
+            s.reg = next;
+        }
+        s.to = y + 1;
+        s.rendered[y] = 1;
+        s.used = s.fresh = true;
+        return true;
+    }
+};
+std::unique_ptr<Mixer> mix;
+} // namespace
+
+bool Start(GPU &gpu) {
+    mix.reset(new (std::nothrow) Mixer(gpu));
+    if (mix && mix->Init())
+        return true;
+    Stop();
+    return false;
+}
+void Stop() {
+    gpu_stats::Bind(0);
+    mix.reset();
+}
+void Prove() {
+    for (unsigned i = 0; i < layers::Kinds; ++i)
+        for (unsigned full = 0; full < 2; ++full)
+            layers::Program().Init(i, full);
+    std::make_unique<SpriteBatch>()->Init();
+    std::make_unique<Trail>()->Init();
+    std::make_unique<Captures>()->Init();
+    gpu_stats::Bind(0);
+    glGetError();
+}
+void Begin() {
+    if (!mix)
+        return;
+    if (mix->swap != mix->gpu.ScreenSwap)
+        for (auto &s : mix->side)
+            s.reusable = false;
+    mix->swap = mix->gpu.ScreenSwap;
+    for (auto &s : mix->side) {
+        s.used = s.complete = s.steady = false;
+        s.from = s.to = 0;
+        memset(s.rendered, 0, sizeof(s.rendered));
+    }
+}
+bool Sprites(unsigned e, int first, int last) {
+    return mix && mix->Sprites(e, first, last);
+}
+const u16 *SpriteState(unsigned e, unsigned &disp) {
+    if (!mix || !mix->side[e].gpuObj)
+        return nullptr;
+    disp = mix->side[e].disp;
+    return mix->side[e].oam;
+}
+bool Line(unsigned engine, unsigned line, const u32 *sprites, const u8 *window) {
+    return mix && mix->Line(engine, line, sprites, window);
+}
+bool SkipLine(unsigned y) {
+    if (!mix)
+        return false;
+    Strip &a = mix->side[0], &b = mix->side[1];
+    const GPU &gpu = mix->gpu;
+    if (!a.steady || !b.steady || a.to != y || b.to != y || a.from == y || b.from == y ||
+        gpu.PaletteDirty)
+        return false;
+    // Changes for sprites that are off wait until they are shown.
+    const u32 objects = (a.reg.enable >> 4 & 1) | (b.reg.enable >> 3 & 2);
+    if ((gpu.PendingLayers & (3 | objects << 2)) || (gpu.OAMDirty & objects))
+        return false;
+    if (a.reg.disp & 0xe000)
+        mix->Windows(0, y, nullptr);
+    if (b.reg.disp & 0xe000)
+        mix->Windows(1, y, nullptr);
+    a.to = b.to = y + 1;
+    a.rendered[y] = b.rendered[y] = 1;
+    return true;
+}
+void Finish() {
+    if (mix) {
+        mix->Flush(0);
+        mix->Flush(1);
+        if (mix->trail.pending && mix->side[0].to == 192)
+            mix->trail.Finish(mix->side[0].textures[4]);
+        mix->FinishCapture();
+    }
+}
+bool Capturing() {
+    return mix && (mix->trail.active || mix->captures.bank >= 0);
+}
+bool Held(unsigned bank) {
+    return mix && mix->captures.held >> bank & 1;
+}
+void ReleaseCapture(unsigned bank) {
+    if (Held(bank))
+        mix->captures.Store(mix->gpu, bank);
+    if (!mix || mix->trail.bank != int(bank))
+        return;
+    if (mix->trail.pending) { // while the frame is being drawn
+        mix->Flush(0);
+        mix->trail.Abort(mix->gpu, mix->side[0].fbo, mix->side[0].to);
+    } else
+        mix->trail.Store(mix->gpu);
+}
+unsigned Screen(unsigned screen, const void *cpu) {
+    if (!mix)
+        return 0;
+    auto &s = mix->side[screen ^ unsigned(!mix->swap)];
+    if (!s.used)
+        return 0;
+    mix->Flush(screen ^ unsigned(!mix->swap));
+    auto &trail = mix->trail;
+    if (&s == &mix->side[0] && trail.active) {
+        trail.Finish(s.textures[4]);
+        return trail.textures[trail.shown];
+    }
+    if (&s == &mix->side[0] && mix->captures.tinted)
+        return trail.textures[2];
+    // Only the lines that needed software are uploaded, even when a
+    // register changes the display mode halfway through a frame.
+    if (!s.complete) {
+        glBindTexture(GL_TEXTURE_2D, s.textures[4]);
+        for (unsigned y = 0; y < 192;) {
+            if (s.rendered[y]) {
+                ++y;
+                continue;
+            }
+            unsigned start = y++;
+            while (y < 192 && !s.rendered[y])
+                ++y;
+            s.reusable = false;
+            profile::sample.auxBytes += 1024 * (y - start);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 256, y - start, GL_RGBA, GL_UNSIGNED_BYTE,
+                            static_cast<const u32 *>(cpu) + start * 256);
+        }
+        s.complete = true;
+    }
+    return s.textures[4];
+}
+void Download(void *top, void *bottom) {
+    for (unsigned i = 0; i < 2; i++) {
+        void *dst = i ? bottom : top;
+        if (!Screen(i, dst))
+            continue;
+        auto &s = mix->side[i ^ unsigned(!mix->swap)];
+        const auto &trail = mix->trail;
+        const bool a = &s == &mix->side[0];
+        gpu_stats::Bind(a && trail.active ? trail.fbo[trail.shown] : a && mix->captures.tinted ? trail.fbo[2] : s.fbo);
+        glReadPixels(0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        gpu_stats::Bind(0);
+    }
+}
+} // namespace belle::compose
