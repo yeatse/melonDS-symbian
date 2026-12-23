@@ -66,6 +66,25 @@ u32 CartCommon::Checksum() const
     crc = CRC32(&ROM[header.ARM9ROMOffset], header.ARM9Size, crc);
     crc = CRC32(&ROM[header.ARM7ROMOffset], header.ARM7Size, crc);
 
+#ifdef MELONDS_NDS_ONLY
+    if (IsDSi && Reader)
+    {
+        auto hash = [&](u32 offset, u32 size) {
+            if (offset > ROMLength || size > ROMLength - offset) return;
+            while (size)
+            {
+                u32 part = std::min(size, 4096 - (offset & 4095));
+                const u8* page = Reader->Page(offset & ~4095u);
+                crc = CRC32(page + (offset & 4095), part, crc);
+                offset += part;
+                size -= part;
+            }
+        };
+        hash(header.DSiARM9iROMOffset, header.DSiARM9iSize);
+        hash(header.DSiARM7iROMOffset, header.DSiARM7iSize);
+        return crc;
+    }
+#endif
     if (IsDSi)
     {
         crc = CRC32(&ROM[header.DSiARM9iROMOffset], header.DSiARM9iSize, crc);
@@ -127,20 +146,28 @@ u32 CartCommon::ROMRead32()
     u32 addrlo = ROMAddr & 0xFFF;
     u32 ret;
 
+    const u8* page = ROM.get();
+#ifdef MELONDS_NDS_ONLY
+    if (Reader && addrhi >= Reader->ResidentSize)
+        page = Reader->Page(addrhi);
+    else
+#endif
+        page += addrhi;
+
     if (addrlo & 0x3)
     {
-        ret = ROM[addrhi | addrlo];
+        ret = page[addrlo];
         addrlo = (addrlo + 1) & 0xFFF;
-        ret |= (ROM[addrhi | addrlo] << 8);
+        ret |= (page[addrlo] << 8);
         addrlo = (addrlo + 1) & 0xFFF;
-        ret |= (ROM[addrhi | addrlo] << 16);
+        ret |= (page[addrlo] << 16);
         addrlo = (addrlo + 1) & 0xFFF;
-        ret |= (ROM[addrhi | addrlo] << 24);
+        ret |= (page[addrlo] << 24);
         addrlo = (addrlo + 1) & 0xFFF;
     }
     else
     {
-        ret = *(u32*)&ROM[addrhi | addrlo];
+        ret = *reinterpret_cast<const u32*>(&page[addrlo]);
         addrlo = (addrlo + 4) & 0xFFF;
     }
 
@@ -303,10 +330,31 @@ u32 CartCommon::ROMCommandReceive()
     return 0;
 }
 
+#ifdef MELONDS_NDS_ONLY
+void CartCommon::ROMCommandReceiveWords(u32* out, u32 count)
+{
+    const u32 low = ROMAddr & 0xFFF;
+    const bool plain = (Type() == CartType::Retail || Type() == CartType::RetailIR || Type() == CartType::RetailBT) &&
+                       !ResetState && CmdEncMode == 2 && ROMCmd[0] == 0xB7;
+    if (!plain || (low & 3) || low + count * 4 > 0x1000)
+    {
+        for (u32 i = 0; i < count; i++) out[i] = ROMCommandReceive();
+        return;
+    }
+    const u32 high = ROMAddr & ROMMask & ~0xFFF;
+    const u8* page = Reader && high >= Reader->ResidentSize ? Reader->Page(high) : ROM.get() + high;
+    memcpy(out, page + low, count * 4);
+    ROMAddr = high | ((low + count * 4) & 0xFFF);
+}
+#endif
+
 const NDSBanner* CartCommon::Banner() const
 {
     const NDSHeader& header = GetHeader();
     size_t bannersize = header.IsDSi() ? 0x23C0 : 0xA40;
+#ifdef MELONDS_NDS_ONLY
+    if (Reader && header.BannerOffset > Reader->ResidentSize - bannersize) return nullptr;
+#endif
     if (header.BannerOffset >= 0x200 && header.BannerOffset < (ROMLength - bannersize))
     {
         return reinterpret_cast<const NDSBanner*>(ROM.get() + header.BannerOffset);

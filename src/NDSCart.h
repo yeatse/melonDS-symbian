@@ -61,6 +61,9 @@ struct NDSCartArgs
     /// If 0, then the cart's SRAM buffer will be empty.
     /// Ignored for homebrew ROMs.
     u32 SRAMLength = 0;
+#ifdef MELONDS_NDS_ONLY
+    std::unique_ptr<ROMReader> Reader;
+#endif
 };
 
 class NDSCartSlot
@@ -127,6 +130,9 @@ public:
     u8 ReadSPIData(u32 cpu) const noexcept { return Interfaces[cpu].ReadSPIData(); }
     void WriteSPIData(u32 cpu, u8 val) noexcept { Interfaces[cpu].WriteSPIData(val); }
 
+#ifdef __SYMBIAN32__
+    const u32* ROMStatus(u32 cpu) const noexcept { return &Interfaces[cpu].ROMCnt; }
+#endif
     u32 ReadROMCnt(u32 cpu) const noexcept { return Interfaces[cpu].ROMCnt; }
     void WriteROMCnt(u32 cpu, u32 val, u32 mask) noexcept { Interfaces[cpu].WriteROMCnt(val, mask); };
 
@@ -136,6 +142,9 @@ public:
     void WriteKey2Seed1(u32 cpu, u64 val, u64 mask) { Interfaces[cpu].WriteKey2Seed1(val, mask); }
 
     u32 ReadROMData(u32 cpu) noexcept { return Interfaces[cpu].ReadROMData(); }
+#ifdef MELONDS_NDS_ONLY
+    u32 ReadROMWords(u32 cpu, u32* out, u32 count) noexcept { return Interfaces[cpu].ReadROMWords(out, count); }
+#endif
     void WriteROMData(u32 cpu, u32 val, u32 mask) noexcept { Interfaces[cpu].WriteROMData(val, mask); }
 
     void CheckDMA(u32 cpu) { return Interfaces[cpu].CheckDMA(); }
@@ -171,6 +180,10 @@ private:
         void WriteKey2Seed1(u64 val, u64 mask) { Key2_Seed1 = (Key2_Seed1 & ~mask) | (val & mask); }
 
         u32 ReadROMData();
+#ifdef MELONDS_NDS_ONLY
+        // Reads up to that many words as long as there are any
+        u32 ReadROMWords(u32* out, u32 count);
+#endif
         void WriteROMData(u32 val, u32 mask);
 
         void ROMReceiveData(u32 param);

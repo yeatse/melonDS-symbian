@@ -46,6 +46,17 @@ enum CartType
 
 class NDSCartSlot;
 
+#ifdef MELONDS_NDS_ONLY
+// Keep the direct-boot area resident. The rest is read one card page at a time.
+// A page remains valid until the next call to Page().
+struct ROMReader
+{
+    virtual ~ROMReader() = default;
+    virtual const u8* Page(u32 alignedOffset) = 0;
+    u32 ResidentSize = 0;
+};
+#endif
+
 // CartCommon -- base code shared by all cart types
 class CartCommon
 {
@@ -66,6 +77,10 @@ public:
 
     virtual void ROMCommandStart(NDSCart::NDSCartSlot& cartslot, const u8* cmd);
     virtual u32 ROMCommandReceive();
+#ifdef MELONDS_NDS_ONLY
+    // Same as that many calls of ROMCommandReceive
+    virtual void ROMCommandReceiveWords(u32* out, u32 count);
+#endif
     virtual void ROMCommandTransmit(u32 val) {}
     virtual void ROMCommandFinish() {}
 
@@ -85,6 +100,10 @@ public:
     [[nodiscard]] const NDSBanner* Banner() const;
     [[nodiscard]] const ROMListEntry& GetROMParams() const { return ROMParams; };
     [[nodiscard]] u32 ID() const { return ChipID; }
+#ifdef MELONDS_NDS_ONLY
+    // In a streamed cart GetROM() covers only Reader->ResidentSize bytes.
+    std::unique_ptr<ROMReader> Reader;
+#endif
     [[nodiscard]] const u8* GetROM() const { return ROM.get(); }
     [[nodiscard]] u32 GetROMLength() const { return ROMLength; }
 

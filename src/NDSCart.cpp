@@ -403,11 +403,25 @@ std::unique_ptr<CartCommon> ParseROM(std::unique_ptr<u8[]>&& romdata, u32 romlen
         return nullptr;
     }
 
+#ifdef MELONDS_NDS_ONLY
+    // Padding a prefix as if it contained the full file would overread it.
+    if (args && args->Reader && (romlen & (romlen - 1))) return nullptr;
+#endif
     auto [cartrom, cartromsize] = PadToPowerOf2(std::move(romdata), romlen);
 
     NDSHeader header {};
     memcpy(&header, cartrom.get(), sizeof(header));
 
+#ifdef MELONDS_NDS_ONLY
+    if (args && args->Reader)
+    {
+        const u32 end = args->Reader->ResidentSize;
+        if (end < 0x10000 || end > romlen || (end & 4095) ||
+            header.ARM9ROMOffset > end || header.ARM9Size > end - header.ARM9ROMOffset ||
+            header.ARM7ROMOffset > end || header.ARM7Size > end - header.ARM7ROMOffset)
+            return nullptr;
+    }
+#endif
     if (!ValidateROM(cartromsize, header))
     {
         Log(LogLevel::Error, "NDSCart: ROM header verification failed\n");
@@ -480,6 +494,13 @@ std::unique_ptr<CartCommon> ParseROM(std::unique_ptr<u8[]>&& romdata, u32 romlen
     std::unique_ptr<CartCommon> cart;
     std::unique_ptr<u8[]> sram = args ? std::move(args->SRAM) : nullptr;
     u32 sramlen = args ? args->SRAMLength : 0;
+#ifdef MELONDS_NDS_ONLY
+    if (homebrew || (gametitle[0] == 0 && !strncmp("SD/TF-NDS", gametitle + 1, 9) && gamecode == 0x414D5341))
+    {
+        Log(LogLevel::Error, "SD-backed cartridges are unavailable in this build\n");
+        return nullptr;
+    }
+#else
     if (homebrew)
     {
         std::optional<FATStorage> sdcard = args && args->SDCard ? std::make_optional<FATStorage>(std::move(*args->SDCard)) : std::nullopt;
@@ -490,6 +511,7 @@ std::unique_ptr<CartCommon> ParseROM(std::unique_ptr<u8[]>&& romdata, u32 romlen
         std::optional<FATStorage> sdcard = args && args->SDCard ? std::make_optional<FATStorage>(std::move(*args->SDCard)) : std::nullopt;
         cart = std::make_unique<CartR4>(std::move(cartrom), cartromsize, cartid, romparams, CartR4TypeR4, CartR4LanguageEnglish, userdata, std::move(sdcard));
     }
+#endif
     else if (cartid & 0x08000000)
         cart = std::make_unique<CartRetailNAND>(std::move(cartrom), cartromsize, cartid, romparams, std::move(sram), sramlen, userdata);
     else if (irversion != 0)
@@ -499,6 +521,9 @@ std::unique_ptr<CartCommon> ParseROM(std::unique_ptr<u8[]>&& romdata, u32 romlen
     else
         cart = std::make_unique<CartRetail>(std::move(cartrom), cartromsize, cartid, badDSiDump, romparams, std::move(sram), sramlen, userdata);
 
+#ifdef MELONDS_NDS_ONLY
+    if (args) cart->Reader = std::move(args->Reader);
+#endif
     args = std::nullopt;
     return cart;
 }
@@ -820,7 +845,15 @@ void NDSCartSlot::Interface::WriteROMCnt(u32 val, u32 mask)
         if (datasize == 0)
             Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * cmddelay, ROMTransfer_End, 0);
         else
+#ifdef MELONDS_NDS_ONLY
+            // The time of a whole block is spent before its first word.
+            // The rest is then available as fast as it is read.
+            Parent.NDS.ScheduleEvent(ROMTransferEvent, false,
+                                     xfercycle * (cmddelay + std::min(ROMTransferLen, 0x200u)),
+                                     ROMTransfer_ReceiveData, 0);
+#else
             Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * (cmddelay + 4), ROMTransfer_ReceiveData, 0);
+#endif
     }
     else
     {
@@ -887,6 +920,15 @@ void NDSCartSlot::Interface::ROMAdvanceReceive()
 
     u32 xfercycle = (ROMCnt & (1<<27)) ? 8 : 5;
     u32 delay = 4;
+#ifdef MELONDS_NDS_ONLY
+    if (ROMTransferPos & 0x1FF)
+    {
+        if (ROMDataCount) ROMDataLate = true;
+        else              ROMReceiveData(0);
+        return;
+    }
+    delay = std::min(ROMTransferLen - ROMTransferPos, 0x200u);
+#endif
     if (!(ROMTransferPos & 0x1FF))
         delay += ((ROMCnt >> 16) & 0x3F);
 
@@ -981,6 +1023,7 @@ void NDSCartSlot::Interface::CheckDMA()
         else
             Parent.NDS.CheckDMAs(0, 0x05);
     }
+#ifndef MELONDS_NDS_ONLY
     else
     {
         assert(Parent.NDS.ConsoleType == 1);
@@ -992,6 +1035,7 @@ void NDSCartSlot::Interface::CheckDMA()
         else
             dsi.CheckNDMAs(0, 0x05);
     }
+#endif
 }
 
 u32 NDSCartSlot::Interface::ReadROMData()
@@ -1025,6 +1069,35 @@ u32 NDSCartSlot::Interface::ReadROMData()
 
     return ret;
 }
+
+#ifdef MELONDS_NDS_ONLY
+u32 NDSCartSlot::Interface::ReadROMWords(u32* out, u32 count)
+{
+    u32 done = 0;
+    while (done < count && (ROMCnt & (1<<23)) && !(ROMCnt & (1<<30)))
+    {
+        // Inside a block of 512 bytes one word is ready and the next one
+        // comes when it is read.
+        const u32 end = std::min(ROMTransferLen, (ROMTransferPos + 0x1FF) & ~0x1FF);
+        const u32 n = ROMTransferPos < end ? std::min(count - done, (end - ROMTransferPos) >> 2) : 0;
+        if (n < 2 || ROMDataCount != 1 || !ROMDataLate || !Parent.CartActive || Parent.CPUSelect != Num)
+        {
+            out[done++] = ReadROMData();
+            continue;
+        }
+        out[done] = ROMData[ROMDataPosCPU];
+        Parent.Cart->ROMCommandReceiveWords(out + done + 1, n - 1);
+        ROMDataPosCPU ^= n & 1;
+        ROMData[ROMDataPosCPU] = Parent.Cart->ROMCommandReceive();
+        ROMDataPosCart ^= n & 1;
+        ROMTransferPos += n * 4;
+        done += n;
+        ROMDataLate = false;
+        ROMAdvanceReceive();
+    }
+    return done;
+}
+#endif
 
 void NDSCartSlot::Interface::WriteROMData(u32 val, u32 mask)
 {
