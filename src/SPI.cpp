@@ -456,9 +456,11 @@ SPIHost::SPIHost(melonDS::NDS& nds, Firmware&& firmware) : NDS(nds)
     Devices[SPIDevice_FirmwareMem] = new FirmwareMem(NDS, std::move(firmware));
     Devices[SPIDevice_PowerMan] = new PowerMan(NDS);
 
+#ifndef MELONDS_NDS_ONLY
     if (NDS.ConsoleType == 1)
         Devices[SPIDevice_TSC] = new DSi_TSC(static_cast<DSi&>(NDS));
     else
+#endif
         Devices[SPIDevice_TSC] = new TSC(NDS);
 }
 
@@ -559,6 +561,16 @@ void SPIHost::WriteData(u8 val)
         Log(LogLevel::Warn, "SPI to unknown device %04X %02X\n", Cnt, val);
     }
 
+#ifdef __SYMBIAN32__
+    // Some games read the touchscreen more than a hundred times per frame and
+    // wait for each of the three bytes. Nobody can tell when a byte arrives
+    // without an interrupt, except by asking.
+    if (!(Cnt & (1<<14)))
+    {
+        Cnt &= ~(1<<7);
+        return;
+    }
+#endif
     // SPI transfers one bit per cycle -> 8 cycles per byte
     u32 delay = 8 * (8 << (Cnt & 0x3));
     NDS.ScheduleEvent(Event_SPITransfer, false, delay, 0, 0);

@@ -232,13 +232,15 @@ public:
     [[nodiscard]] u8* GetNWRAM_C() noexcept { return NWRAM_C.data(); }
     [[nodiscard]] const u8* GetNWRAM_C() const noexcept { return NWRAM_C.data(); }
 private:
-    std::array<u8, MainRAMMaxSize> MainRAM {};
-    std::array<u8, ARM7WRAMSize> ARM7WRAM {};
-    std::array<u8, SharedWRAMSize> SharedWRAM {};
-    std::array<u8, DTCMPhysicalSize> DTCM {};
-    std::array<u8, NWRAMSize> NWRAM_A {};
-    std::array<u8, NWRAMSize> NWRAM_B {};
-    std::array<u8, NWRAMSize> NWRAM_C {};
+    // These are accessed as words. A byte array alone may start at any
+    // address, and an ARM11 LDM/STM faults unless it is word-aligned.
+    alignas(32) std::array<u8, MainRAMMaxSize> MainRAM {};
+    alignas(32) std::array<u8, ARM7WRAMSize> ARM7WRAM {};
+    alignas(32) std::array<u8, SharedWRAMSize> SharedWRAM {};
+    alignas(32) std::array<u8, DTCMPhysicalSize> DTCM {};
+    alignas(32) std::array<u8, NWRAMSize> NWRAM_A {};
+    alignas(32) std::array<u8, NWRAMSize> NWRAM_B {};
+    alignas(32) std::array<u8, NWRAMSize> NWRAM_C {};
 #endif
 };
 }

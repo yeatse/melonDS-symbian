@@ -21,6 +21,9 @@
 #include "NDS.h"
 #include "DSi.h"
 #include "ARM.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/cpu/jit_pages.h"
+#endif
 #include "Platform.h"
 #include "ARMJIT_Memory.h"
 #include "ARMJIT.h"
@@ -105,6 +108,9 @@ void ARMv5::CP15DoSavestate(Savestate* file)
 
 void ARMv5::UpdateDTCMSetting()
 {
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[0];
+#endif
     u32 newDTCMBase;
     u32 newDTCMMask;
     u32 newDTCMSize;
@@ -133,6 +139,9 @@ void ARMv5::UpdateDTCMSetting()
 
 void ARMv5::UpdateITCMSetting()
 {
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[0];
+#endif
     if (CP15Control & (1<<18))
     {
         ITCMSize = 0x200 << ((ITCMSetting >> 1) & 0x1F);
@@ -151,6 +160,9 @@ void ARMv5::UpdateITCMSetting()
 // (not to the region range/enabled status)
 void ARMv5::UpdatePURegion(u32 n)
 {
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[0];
+#endif
     if (!(CP15Control & (1<<0)))
         return;
 
@@ -262,6 +274,9 @@ void ARMv5::UpdatePURegion(u32 n)
 
 void ARMv5::UpdatePURegions(bool update_all)
 {
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[0];
+#endif
     if (!(CP15Control & (1<<0)))
     {
         // PU disabled
@@ -297,6 +312,10 @@ void ARMv5::UpdatePURegions(bool update_all)
 
 void ARMv5::UpdateRegionTimings(u32 addrstart, u32 addrend)
 {
+#ifdef __SYMBIAN32__
+    if (addrstart <= 0x4000 || (addrstart <= 0xffff0 && addrend > 0xffff0))
+        ++belle::jit::generation[0];
+#endif
     for (u32 i = addrstart; i < addrend; i++)
     {
         u8 pu = PU_Map[i];
@@ -935,6 +954,9 @@ void ARMv5::DataWrite8(u32 addr, u8 val)
     {
         DataCycles = 1;
         *(u8*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.itcm[(addr & (ITCMPhysicalSize - 1)) >> 12], addr);
+#endif
         NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_ITCM>(addr);
         return;
     }
@@ -965,6 +987,9 @@ void ARMv5::DataWrite16(u32 addr, u16 val)
     {
         DataCycles = 1;
         *(u16*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.itcm[(addr & (ITCMPhysicalSize - 1)) >> 12], addr);
+#endif
         NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_ITCM>(addr);
         return;
     }
@@ -995,6 +1020,9 @@ void ARMv5::DataWrite32(u32 addr, u32 val)
     {
         DataCycles = 1;
         *(u32*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.itcm[(addr & (ITCMPhysicalSize - 1)) >> 12], addr);
+#endif
         NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_ITCM>(addr);
         return;
     }
@@ -1005,7 +1033,18 @@ void ARMv5::DataWrite32(u32 addr, u32 val)
         return;
     }
 
-    BusWrite32(addr, val);
+#ifdef __SYMBIAN32__
+    // Keep the normal permission check, TCM overlays and access timings.
+    // Each word still enters the real FIFO or starts its own math event.
+    // The packed FIFO port and the direct command ports (0x440-0x5CB)
+    // have no other IO register in their range.
+    if (addr - 0x04000400 < 0x1CC && !NDS.ConsoleType)
+        NDS.GPU.GPU3D.Write32(addr, val);
+    else if ((addr - 0x04000290 < 16 || addr - 0x040002B8 < 8) && !NDS.ConsoleType)
+        NDS.ARM9IOWrite32(addr, val);
+    else
+#endif
+        BusWrite32(addr, val);
     DataCycles = MemTimings[addr >> 12][2];
 }
 
@@ -1017,6 +1056,9 @@ void ARMv5::DataWrite32S(u32 addr, u32 val)
     {
         DataCycles += 1;
         *(u32*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.itcm[(addr & (ITCMPhysicalSize - 1)) >> 12], addr);
+#endif
 #ifdef JIT_ENABLED
         NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_ITCM>(addr);
 #endif
@@ -1029,7 +1071,18 @@ void ARMv5::DataWrite32S(u32 addr, u32 val)
         return;
     }
 
-    BusWrite32(addr, val);
+#ifdef __SYMBIAN32__
+    // Keep the normal permission check, TCM overlays and access timings.
+    // Each word still enters the real FIFO or starts its own math event.
+    // The packed FIFO port and the direct command ports (0x440-0x5CB)
+    // have no other IO register in their range.
+    if (addr - 0x04000400 < 0x1CC && !NDS.ConsoleType)
+        NDS.GPU.GPU3D.Write32(addr, val);
+    else if ((addr - 0x04000290 < 16 || addr - 0x040002B8 < 8) && !NDS.ConsoleType)
+        NDS.ARM9IOWrite32(addr, val);
+    else
+#endif
+        BusWrite32(addr, val);
     DataCycles += MemTimings[addr >> 12][3];
 }
 

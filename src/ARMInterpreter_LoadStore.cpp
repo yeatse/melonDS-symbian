@@ -18,6 +18,12 @@
 
 #include <stdio.h>
 #include "ARM.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/cpu/jit_pages.h"
+#endif
+#ifdef MELONDS_NDS_ONLY
+#include "NDS.h"
+#endif
 
 
 namespace melonDS::ARMInterpreter
@@ -390,8 +396,85 @@ void A_SWPB(ARM* cpu)
 
 
 
+#ifdef MELONDS_NDS_ONLY
+// A single-page transfer can check protection and bus timing once. MMIO,
+// user banks and overlapping base registers take the general path.
+template<bool Load, bool Pop = false>
+static inline bool TransferRAM(ARM* cpu, u32 instr)
+{
+    const u32 rn = (instr >> 16) & 15;
+    const u32 regs = instr & 0xFFFF;
+    if (!regs || rn == 15 || (regs & ((1u << rn) | (Load ? 0 : 0x8000))) || (instr & (1 << 22))) return false;
+    const u32 count = __builtin_popcount(regs);
+    const u32 base = cpu->R[rn];
+    const bool up = instr & (1 << 23);
+    const u32 end = up ? base + 4*count : base - 4*count;
+    const u32 addr = (up ? base : end) + (up == bool(instr & (1 << 24)) ? 4 : 0);
+    if ((addr & 3) || (addr & 4095) + 4*count > 4096) return false;
+
+    auto& nds = cpu->NDS;
+    u8* ptr;
+    if (cpu->Num == 0)
+    {
+        auto& arm = *static_cast<ARMv5*>(cpu);
+        if (!(arm.PU_Map[addr >> 12] & (Load ? 1 : 2)) || addr < arm.ITCMSize ||
+            (arm.DTCMMask & 4095)) return false;
+        if ((addr & arm.DTCMMask) == arm.DTCMBase)
+        {
+            ptr = arm.DTCM + (addr & (DTCMPhysicalSize - 1));
+            cpu->DataCycles = count;
+        }
+        else if ((addr >> 24) == 2)
+        {
+            ptr = nds.MainRAM + (addr & nds.MainRAMMask);
+            const auto& timing = arm.MemTimings[addr >> 12];
+            cpu->DataCycles = timing[2] + (count - 1) * timing[3];
+        }
+        else return false;
+    }
+    else
+    {
+        if ((addr >> 24) == 2) ptr = nds.MainRAM + (addr & nds.MainRAMMask);
+        else if ((addr >> 23) == 7) ptr = nds.ARM7WRAM + (addr & (nds.ARM7WRAMSize - 1));
+        else return false;
+        const auto& timing = nds.ARM7MemTimings[addr >> 15];
+        cpu->DataCycles = timing[2] + (count - 1) * timing[3];
+    }
+    cpu->DataRegion = addr;
+#ifdef __SYMBIAN32__
+    if constexpr (!Load)
+        if (auto* page = belle::jit::pages.Locate(nds, ptr)) belle::jit::Touch(*page, addr, 4 * count);
+#endif
+    auto* words = reinterpret_cast<u32*>(ptr);
+    for (u32 mask = regs & 0x7FFF; mask; mask &= mask - 1)
+    {
+        const unsigned i = __builtin_ctz(mask);
+        if constexpr (Load) cpu->R[i] = *words++;
+        else *words++ = cpu->R[i];
+    }
+    if (!Pop && (instr & (1 << 21))) cpu->R[rn] = end;
+    if constexpr (Load)
+    {
+        if (regs & 0x8000)
+        {
+            u32 dest = *words;
+            if (cpu->Num == 1) dest = (dest & ~1u) | u32(Pop);
+            cpu->JumpTo(dest);
+        }
+        // Thumb POP commits SP after the refill, including abort handling.
+        if constexpr (Pop) cpu->R[13] = end;
+    }
+    if constexpr (Load) cpu->AddCycles_CDI();
+    else cpu->AddCycles_CD();
+    return true;
+}
+#endif
+
 void A_LDM(ARM* cpu)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (TransferRAM<true>(cpu, cpu->CurInstr)) return;
+#endif
     u32 baseid = (cpu->CurInstr >> 16) & 0xF;
     u32 base = cpu->R[baseid];
     u32 wbbase;
@@ -468,6 +551,9 @@ void A_LDM(ARM* cpu)
 
 void A_STM(ARM* cpu)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (TransferRAM<false>(cpu, cpu->CurInstr)) return;
+#endif
     u32 baseid = (cpu->CurInstr >> 16) & 0xF;
     u32 base = cpu->R[baseid];
     u32 oldbase = base;
@@ -693,6 +779,9 @@ void T_LDR_SPREL(ARM* cpu)
 
 void T_PUSH(ARM* cpu)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (TransferRAM<false>(cpu, 0x012D0000 | (cpu->CurInstr & 255) | ((cpu->CurInstr & 256) << 6))) return;
+#endif
     int nregs = __builtin_popcount(cpu->CurInstr & 0x1FF);
     bool first = true;
 
@@ -722,6 +811,9 @@ void T_PUSH(ARM* cpu)
 
 void T_POP(ARM* cpu)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (TransferRAM<true, true>(cpu, 0x00BD0000 | (cpu->CurInstr & 255) | ((cpu->CurInstr & 256) << 7))) return;
+#endif
     u32 base = cpu->R[13];
     bool first = true;
 

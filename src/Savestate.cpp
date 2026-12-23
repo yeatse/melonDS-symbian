@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cstring>
 #include "Savestate.h"
+#include <cstdlib>
 #include "Platform.h"
 
 namespace melonDS

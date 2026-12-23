@@ -262,21 +262,45 @@ public: // TODO: Encapsulate the rest of these members
     int ConsoleType;
     int CurCPU;
 
-    SchedEvent SchedList[Event_MAX] {};
-    u8 ARM9MemTimings[0x40000][8];
-    u32 ARM9Regions[0x40000];
-    u8 ARM7MemTimings[0x20000][4];
-    u32 ARM7Regions[0x20000];
-
-    u32 NumFrames;
-    u32 NumLagFrames;
-    bool LagFrameFlag;
-
-    // no need to worry about those overflowing, they can keep going for atleast 4350 years
+    // Keep the scheduler clocks and bus pointers in immediate range of
+    // the NDS pointer. Even a single interpreter fallback commits cycles.
     u64 ARM9Timestamp, ARM9Target;
     u64 ARM7Timestamp, ARM7Target;
+#ifdef MELONDS_NDS_ONLY
+    // The ARM11 port only constructs the DS. Its two ARM9 clocks per
+    // system clock never change, including on a savestate restore.
+    static constexpr u32 ARM9ClockShift = 1;
+#else
     u32 ARM9ClockShift;
+#endif
+    u64 SystemTime() const { return SysTimestamp; }
+    u32 CPUStop;
 
+    u8* MainRAM;
+    u32 MainRAMMask;
+    u8* SharedWRAM;
+    u8* ARM7WRAM;
+    MemRegion SWRAM_ARM9;
+    MemRegion SWRAM_ARM7;
+
+protected:
+    u32 SchedListMask;
+#ifdef MELONDS_NDS_ONLY
+    u64 NextEventTime = 0;
+#endif
+    u64 SysTimestamp;
+    bool Running;
+    bool RunningGame;
+    u8 TimerCheckMask[2];
+    u64 TimerTimestamp[2];
+#ifdef MELONDS_NDS_ONLY
+    u64 TimerDeadline[2] {}; // next overflow somebody can notice
+    void UpdateTimerDeadline(u32 cpu);
+    // How many of the next interrupts of the last ARM7 timer nobody needs
+    u32 TimerMuted = 0;
+#endif
+
+public:
     u32 IME[2];
     u32 IE[2];
     u32 IF[2];
@@ -284,32 +308,34 @@ public: // TODO: Encapsulate the rest of these members
     u32 IF2;
     Timer Timers[8];
 
-    u32 CPUStop;
+    u32 NumFrames;
+    u32 NumLagFrames;
+    bool LagFrameFlag;
 
     u16 PowerControl9;
 
     u16 ExMemCnt[2];
 
+    SchedEvent SchedList[Event_MAX] {};
+    u8 ARM9MemTimings[0x40000][8];
+    u32 ARM9Regions[0x40000];
+    u8 ARM7MemTimings[0x20000][4];
+    u32 ARM7Regions[0x20000];
+
 protected:
     // These BIOS arrays should be declared *before* the component objects (JIT, SPI, etc.)
     // so that they're initialized before the component objects' constructors run.
-    std::array<u8, ARM9BIOSSize> ARM9BIOS;
-    std::array<u8, ARM7BIOSSize> ARM7BIOS;
+    // The interpreter and the ARM11 recorder fetch aligned words here.
+    alignas(4) std::array<u8, ARM9BIOSSize> ARM9BIOS;
+    alignas(4) std::array<u8, ARM7BIOSSize> ARM7BIOS;
     bool ARM9BIOSNative;
     bool ARM7BIOSNative;
 public: // TODO: Encapsulate the rest of these members
     u16 ARM7BIOSProt;
 
-    u8* MainRAM;
-    u32 MainRAMMask;
-
     const u32 MainRAMMaxSize = 0x1000000;
 
     const u32 SharedWRAMSize = 0x8000;
-    u8* SharedWRAM;
-
-    MemRegion SWRAM_ARM9;
-    MemRegion SWRAM_ARM7;
 
     u32 KeyInput;
     u16 RCnt;
@@ -323,6 +349,10 @@ public: // TODO: Encapsulate the rest of these members
     ARMv4 ARM7;
     melonDS::SPU SPU;
     melonDS::Mic Mic;
+#ifdef MELONDS_NDS_ONLY
+    void MuteTimer(u32 count) { TimerMuted = count; UpdateTimerDeadline(1); }
+    bool IsTimerMuted() const { return TimerMuted; }
+#endif
     SPIHost SPI;
     melonDS::RTC RTC;
     melonDS::Wifi Wifi;
@@ -332,7 +362,6 @@ public: // TODO: Encapsulate the rest of these members
     melonDS::AREngine AREngine;
 
     const u32 ARM7WRAMSize = 0x10000;
-    u8* ARM7WRAM;
 
     // provision for DSi second cart slot
     NDSCart::NDSCartSlot* NDSCartSlots[2];
@@ -427,6 +456,11 @@ public: // TODO: Encapsulate the rest of these members
     void RegisterEventFuncs(u32 id, void* that, const EventFuncList& funcs);
     void UnregisterEventFuncs(u32 id);
     void ScheduleEvent(u32 id, bool periodic, s32 delay, u32 funcid, u32 param);
+#ifdef MELONDS_NDS_ONLY
+    bool EventPending(u32 id) const { return SchedListMask & (1u << id); }
+    // Moves a pending event to an earlier time
+    void AdvanceEvent(u32 id, u64 time);
+#endif
     void CancelEvent(u32 id);
 
     void debug(u32 p);
@@ -437,6 +471,7 @@ public: // TODO: Encapsulate the rest of these members
 
     void UpdateIRQ(u32 cpu);
     void SetIRQ(u32 cpu, u32 irq);
+    void SetIE(u32 cpu, u32 val);
     void ClearIRQ(u32 cpu, u32 irq);
     void SetIRQ2(u32 irq);
     void ClearIRQ2(u32 irq);
@@ -480,6 +515,15 @@ public: // TODO: Encapsulate the rest of these members
     virtual u8 ARM9IORead8(u32 addr);
     virtual u16 ARM9IORead16(u32 addr);
     virtual u32 ARM9IORead32(u32 addr);
+#ifdef __SYMBIAN32__
+    const void* ARM9ReadOnlyWords(u32 addr, u32 bytes) const;
+#endif
+#ifdef MELONDS_NDS_ONLY
+    // Registers of the math unit, 0x04000280 to 0x040002BF
+    u32 ReadMath(u32 addr);
+    void WriteMath(u32 addr, u32 val);
+    bool ARM9Woken = false; // by the ARM7, in its part of the slice
+#endif
     virtual void ARM9IOWrite8(u32 addr, u8 val);
     virtual void ARM9IOWrite16(u32 addr, u16 val);
     virtual void ARM9IOWrite32(u32 addr, u32 val);
@@ -507,35 +551,47 @@ public: // TODO: Encapsulate the rest of these members
 
 protected:
     void InitTimings();
-    u32 SchedListMask;
-    u64 SysTimestamp;
     u8 WRAMCnt;
     u8 PostFlag9;
     u8 PostFlag7;
     u16 PowerControl7;
     u16 WifiWaitCnt;
-    u8 TimerCheckMask[2];
-    u64 TimerTimestamp[2];
+public: // the recompiler accesses the registers
     DMA DMAs[8];
+protected:
     u32 DMA9Fill[4];
     u16 IPCSync9, IPCSync7;
     u16 IPCFIFOCnt9, IPCFIFOCnt7;
     FIFO<u32, 16> IPCFIFO9; // FIFO in which the ARM9 writes
     FIFO<u32, 16> IPCFIFO7;
-    u16 DivCnt;
-    alignas(u64) u32 DivNumerator[2];
-    alignas(u64) u32 DivDenominator[2];
-    alignas(u64) u32 DivQuotient[2];
-    alignas(u64) u32 DivRemainder[2];
+public:
+    // Accessed by translated code. Same places as in the device registers,
+    // starting at 0x04000280. The gaps read as zero.
+    alignas(u64) u16 DivCnt;
+    u16 MathGap0 = 0;
+    u32 MathGap1[3] {};
+    u32 DivNumerator[2];
+    u32 DivDenominator[2];
+    u32 DivQuotient[2];
+    u32 DivRemainder[2];
     u16 SqrtCnt;
-    alignas(u64) u32 SqrtVal[2];
+    u16 MathGap2 = 0;
     u32 SqrtRes;
+    u32 SqrtVal[2];
+#ifdef MELONDS_NDS_ONLY
+    bool DivPending = false, SqrtPending = false;
+#endif
+protected:
     u16 KeyCnt[2];
-    bool Running;
-    bool RunningGame;
     u64 LastSysClockCycles;
     u64 FrameStartTimestamp;
+#ifdef MELONDS_NDS_ONLY
+    u64 FindNextEvent();
+    template <CPUExecuteMode cpuMode>
+    void RunSlices();
+#else
     u64 NextTarget();
+#endif
     u64 NextTargetSleep();
     void CheckKeyIRQ(u32 cpu, u32 oldkey, u32 newkey);
     void Reschedule(u64 target);
@@ -544,6 +600,8 @@ protected:
     void HandleTimerOverflow(u32 tid);
     u16 TimerGetCounter(u32 timer);
     void TimerStart(u32 id, u16 cnt);
+#ifdef MELONDS_NDS_ONLY
+#endif
     void StartDiv();
     void DivDone(u32 param);
     void SqrtDone(u32 param);
@@ -566,7 +624,9 @@ public:
     NDS(NDS&&) = delete;
     NDS& operator=(NDS&&) = delete;
 
+#ifndef MELONDS_NDS_ONLY
     static thread_local NDS* Current;
+#endif
 protected:
     explicit NDS(NDSArgs&& args, int type, void* userdata) noexcept;
     virtual u32 GetSavestateConfig();

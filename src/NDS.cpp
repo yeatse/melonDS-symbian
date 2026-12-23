@@ -22,6 +22,10 @@
 #include <inttypes.h>
 #include "NDS.h"
 #include "ARM.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/cpu/jit_pages.h"
+#include "../symbian/cpu/math_unit.h"
+#endif
 #include "NDSCart.h"
 #include "GBACart.h"
 #include "DMA.h"
@@ -49,8 +53,19 @@ namespace melonDS
 {
 using namespace Platform;
 
+#ifdef MELONDS_NDS_ONLY
+// Only bounds how far the two CPUs drift apart while both are awake. Phantom
+// Hourglass drops every third picture with four times as much.
+const s32 kMaxIterationCycles = 512;
+#else
 const s32 kMaxIterationCycles = 64;
+#endif
 const s32 kIterationCycleMargin = 8;
+#ifdef MELONDS_NDS_ONLY
+#define WATCH_LCD() GPU.Watch()
+#else
+#define WATCH_LCD()
+#endif
 
 // timing notes
 //
@@ -74,7 +89,9 @@ const s32 kIterationCycleMargin = 8;
 //
 // timings for GBA slot and wifi are set up at runtime
 
+#ifndef MELONDS_NDS_ONLY
 thread_local NDS* NDS::Current = nullptr;
+#endif
 
 NDS::NDS() noexcept :
     NDS(
@@ -186,6 +203,9 @@ void NDS::SetARM9RegionTimings(u32 addrstart, u32 addrend, u32 region, int buswi
 
 void NDS::SetARM7RegionTimings(u32 addrstart, u32 addrend, u32 region, int buswidth, int nonseq, int seq)
 {
+#ifdef __SYMBIAN32__
+    if (addrstart < 0x4000) ++belle::jit::generation[1];
+#endif
     addrstart >>= 3;
     addrend   >>= 3;
 
@@ -357,6 +377,9 @@ void NDS::SetupDirectBoot()
         NDS::ARM7Write32(header.ARM7RAMAddress+i, tmp);
     }
 
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[1];
+#endif
     ARM7BIOSProt = 0x1204;
 
     SPI.GetFirmwareMem()->SetupDirectBoot();
@@ -437,6 +460,12 @@ void NDS::SetupDirectBoot(const std::string& romname)
 
 void NDS::Reset()
 {
+#ifdef __SYMBIAN32__
+    {
+        ++belle::jit::generation[0];
+        ++belle::jit::generation[1];
+    }
+#endif
     Platform::FileHandle* f;
     u32 i;
 
@@ -447,6 +476,9 @@ void NDS::Reset()
 
     JIT.Reset();
 
+#ifdef MELONDS_NDS_ONLY
+    MainRAMMask = 0x3FFFFF;
+#else
     if (ConsoleType == 1)
     {
         // BIOS files are now loaded by the frontend
@@ -459,6 +491,7 @@ void NDS::Reset()
         ARM9ClockShift = 1;
         MainRAMMask = 0x3FFFFF;
     }
+#endif
     // has to be called before InitTimings
     // otherwise some PU settings are completely
     // unitialised on the first run
@@ -534,6 +567,11 @@ void NDS::Reset()
         evt.Param = 0;
     }
     SchedListMask = 0;
+#ifdef MELONDS_NDS_ONLY
+    NextEventTime = 0;
+    TimerDeadline[0] = TimerDeadline[1] = 0;
+    TimerMuted = 0;
+#endif
 
     KeyInput = 0x007F03FF;
     KeyCnt[0] = 0;
@@ -630,6 +668,15 @@ u32 NDS::GetSavestateConfig()
 
 bool NDS::DoSavestate(Savestate* file)
 {
+#ifdef __SYMBIAN32__
+    if (!file->Saving) {
+        ++belle::jit::generation[0];
+        ++belle::jit::generation[1];
+    }
+#endif
+#ifdef MELONDS_NDS_ONLY
+    if (file->Saving) GPU.ExposeStep();
+#endif
     file->Section("NDSG");
 
     u32 config = GetSavestateConfig();
@@ -679,6 +726,13 @@ bool NDS::DoSavestate(Savestate* file)
     IPCFIFO9.DoSavestate(file);
     IPCFIFO7.DoSavestate(file);
 
+#ifdef MELONDS_NDS_ONLY
+    if (file->Saving)
+    {
+        if (DivPending) DivDone(0);
+        if (SqrtPending) SqrtDone(0);
+    }
+#endif
     file->Var16(&DivCnt);
     file->Var16(&SqrtCnt);
 
@@ -707,6 +761,13 @@ bool NDS::DoSavestate(Savestate* file)
         file->Var32(&evt.Param);
     }
     file->Var32(&SchedListMask);
+#ifdef MELONDS_NDS_ONLY
+    NextEventTime = 0;
+    TimerDeadline[0] = TimerDeadline[1] = 0;
+    TimerMuted = 0;
+    if (!file->Saving) SPU.NextSample = SchedList[Event_SPU].Timestamp;
+    if (!file->Saving) GPU.RestoreStep();
+#endif
     file->Var64(&ARM9Timestamp);
     file->Var64(&ARM9Target);
     file->Var64(&ARM7Timestamp);
@@ -763,6 +824,10 @@ bool NDS::DoSavestate(Savestate* file)
         SPU.SetPowerCnt(PowerControl7 & 0x0001);
         Wifi.SetPowerCnt(PowerControl7 & 0x0002);
 
+#ifdef MELONDS_NDS_ONLY
+        // States of the engine that kept its own time may hold commands
+        if (!GPU.GPU3D.FlushRequest) GPU.GPU3D.Drain();
+#endif
 #ifdef JIT_ENABLED
         JIT.Reset();
 #endif
@@ -803,16 +868,34 @@ void NDS::LoadBIOS()
 
 void NDS::SetARM7BIOS(const std::array<u8, ARM7BIOSSize>& bios) noexcept
 {
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[1];
+#endif
     ARM7BIOS = bios;
     ARM7BIOSNative = CRC32(ARM7BIOS.data(), ARM7BIOS.size()) == ARM7BIOSCRC32;
 }
 
 void NDS::SetARM9BIOS(const std::array<u8, ARM9BIOSSize>& bios) noexcept
 {
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[0];
+#endif
     ARM9BIOS = bios;
     ARM9BIOSNative = CRC32(ARM9BIOS.data(), ARM9BIOS.size()) == ARM9BIOSCRC32;
 }
 
+#ifdef MELONDS_NDS_ONLY
+u64 NDS::FindNextEvent()
+{
+    u64 next = UINT64_MAX;
+    for (u32 mask = SchedListMask; mask; mask &= mask - 1)
+    {
+        const u32 i = __builtin_ctz(mask);
+        if (i < Event_MAX) next = std::min(next, SchedList[i].Timestamp);
+    }
+    return NextEventTime = next;
+}
+#else
 u64 NDS::NextTarget()
 {
     u64 minEvent = UINT64_MAX;
@@ -837,29 +920,57 @@ u64 NDS::NextTarget()
 
     return max;
 }
+#endif
 
 void NDS::RunSystem(u64 timestamp)
 {
     SysTimestamp = timestamp;
-
+#ifdef MELONDS_NDS_ONLY
+    if (timestamp < NextEventTime) return;
+    // Rebuild the minimum as part of the existing walk. Callbacks
+    // publish newly scheduled slots (even ones we already passed).
+    // Cancellation of the current minimum falls back to a fresh scan.
+    NextEventTime = UINT64_MAX;
+    // Snapshot the mask before callbacks. A handler may schedule or
+    // cancel another slot, but the iteration order must stay unchanged.
+    static_assert(Event_MAX <= 32);
+    for (u32 mask = SchedListMask; mask; mask &= mask - 1)
+    {
+        const u32 i = __builtin_ctz(mask);
+        if (i < Event_MAX)
+#else
     u32 mask = SchedListMask;
     for (int i = 0; i < Event_MAX; i++)
     {
         if (!mask) break;
         if (mask & 0x1)
+#endif
         {
             SchedEvent& evt = SchedList[i];
 
             if (evt.Timestamp <= SysTimestamp)
             {
                 SchedListMask &= ~(1<<i);
+#ifdef MELONDS_NDS_ONLY
+                // An earlier callback may have rearmed this same slot
+                // with a deadline that is already due.
+                if (evt.Timestamp == NextEventTime) NextEventTime = 0;
+#endif
 
                 EventFunc func = evt.Funcs[evt.FuncID];
                 func(evt.That, evt.Param);
             }
+#ifdef MELONDS_NDS_ONLY
+            else if (SchedListMask & (1u << i))
+            {
+                NextEventTime = std::min(NextEventTime, evt.Timestamp);
+            }
+#endif
         }
 
+#ifndef MELONDS_NDS_ONLY
         mask >>= 1;
+#endif
     }
 }
 
@@ -888,6 +999,10 @@ u64 NDS::NextTargetSleep()
 
 void NDS::RunSystemSleep(u64 timestamp)
 {
+#ifdef MELONDS_NDS_ONLY
+    NextEventTime = 0;
+    SPU.NextSample = timestamp + 1024;
+#endif
     u64 offset = timestamp - SysTimestamp;
     SysTimestamp = timestamp;
 
@@ -915,6 +1030,9 @@ void NDS::RunSystemSleep(u64 timestamp)
             if (SchedList[i].Timestamp <= SysTimestamp)
             {
                 SchedList[i].Timestamp += offset;
+#ifdef MELONDS_NDS_ONLY
+                if (i == Event_LCD) GPU.StepTime += offset;
+#endif
             }
         }
 
@@ -922,10 +1040,115 @@ void NDS::RunSystemSleep(u64 timestamp)
     }
 }
 
+#ifdef MELONDS_NDS_ONLY
+// Runs both CPUs from one event to the next until the frame is complete.
+template <CPUExecuteMode cpuMode>
+void NDS::RunSlices()
+{
+    while (Running && GPU.TotalScanlines == 0)
+    {
+        const auto ready = [this](u32 cpu) { return (IF[cpu] & IE[cpu]) != 0; };
+        // A sleeping CPU cannot observe the other one. Waking it up ends
+        // the slice, see SetIRQ.
+        const bool asleep = ARM7.Halted == 1 && !ready(1) && !(CPUStop & CPUStop_DMA7);
+
+        u64 target = NextEventTime ? NextEventTime : FindNextEvent();
+        const u64 deadline = std::min(TimerDeadline[0], TimerDeadline[1]);
+        if (deadline < target) target = std::max(deadline, SysTimestamp + 1);
+        // The other way round the time of the wake-up decides, see below.
+        const bool waiting = !(CPUStop & (CPUStop_GXStall | CPUStop_DMA9)) && ARM9.Halted == 1 && !HaltInterrupted(0);
+        ARM9Woken = false;
+        if (!(asleep || waiting) || (CPUStop & CPUStop_GXStall))
+        {
+            const u64 max = SysTimestamp + kMaxIterationCycles;
+            if (target >= max + kIterationCycleMargin) target = max;
+        }
+        ARM9Target = target << ARM9ClockShift;
+        CurCPU = 0;
+
+        if (__builtin_expect(CPUStop & (CPUStop_GXStall | CPUStop_DMA9), 0))
+        {
+            // A stalled FIFO lasts until the buffers are swapped at VBlank
+            if (CPUStop & CPUStop_GXStall) ARM9Timestamp = ARM9Target;
+            else
+                for (u32 i = 0; i < 4 && !(CPUStop & CPUStop_GXStall); i++)
+                    if (CPUStop & (1 << i)) DMAs[i].Run();
+        }
+        else if (waiting)
+        {
+            ARM9Timestamp = ARM9Target;
+            GPU.MutedCycles = 0;
+        }
+        else
+        {
+            if (GPU.MutedCycles)
+            {
+                ARM9Timestamp += GPU.MutedCycles;
+                GPU.MutedCycles = 0;
+            }
+            ARM9.Execute<cpuMode>();
+        }
+
+        target = ARM9Timestamp >> ARM9ClockShift;
+        if (!waiting && target >= TimerDeadline[0]) RunTimers(0);
+
+        CurCPU = 1;
+        // The ARM9 woke it up at the end of its slice, not before
+        if (asleep && ARM7Timestamp < target) ARM7Timestamp = target;
+        while (ARM7Timestamp < target)
+        {
+            // The slice ended before any event known at its start, so this
+            // one comes from the ARM7 itself, which may be waiting for it:
+            // the save memory and the firmware answer byte by byte.
+            const u64 event = NextEventTime ? NextEventTime : FindNextEvent();
+            if (ARM7Timestamp >= event)
+            {
+                RunSystem(ARM7Timestamp);
+                if (waiting && ARM9Woken) break;
+                continue;
+            }
+            // It may also have started a timer
+            if (ARM7Timestamp >= TimerDeadline[1])
+            {
+                RunTimers(1);
+                if (waiting && ARM9Woken) break;
+            }
+            ARM7Target = std::min({target, event, TimerDeadline[1]}); // might be changed by a reschedule
+            if (__builtin_expect(CPUStop & CPUStop_DMA7, 0))
+            {
+                for (u32 i = 4; i < 8; i++) DMAs[i].Run();
+            }
+            else if (ARM7.Halted == 1 && !ready(1))
+                ARM7Timestamp = ARM7Target;
+            else
+                ARM7.Execute<cpuMode>();
+            if (waiting && ARM9Woken) break;
+        }
+        if (waiting)
+        {
+            // It has slept until the ARM7 called, not until the end.
+            if (ARM9Woken && ARM7Timestamp < target)
+            {
+                target = std::max(ARM7Timestamp, SysTimestamp + 1);
+                ARM9Timestamp = target << ARM9ClockShift;
+            }
+            if (target >= TimerDeadline[0]) RunTimers(0);
+        }
+        if (ARM7Timestamp >= TimerDeadline[1]) RunTimers(1);
+
+        SysTimestamp = target;
+        if (target >= NextEventTime) RunSystem(target);
+        if (__builtin_expect(CPUStop & CPUStop_Sleep, 0)) break;
+    }
+}
+#endif
+
 template <CPUExecuteMode cpuMode>
 u32 NDS::RunFrame()
 {
+#ifndef MELONDS_NDS_ONLY
     Current = this;
+#endif
 
     FrameStartTimestamp = SysTimestamp;
 
@@ -977,6 +1200,9 @@ u32 NDS::RunFrame()
             }
             CPUStop &= ~CPUStop_Wakeup;
 
+#ifdef MELONDS_NDS_ONLY
+            RunSlices<cpuMode>();
+#else
             while (Running && GPU.TotalScanlines==0)
             {
                 u64 target = NextTarget();
@@ -1044,6 +1270,7 @@ u32 NDS::RunFrame()
                     break;
                 }
             }
+#endif
         }
 
         if (GPU.TotalScanlines == 0)
@@ -1061,6 +1288,12 @@ u32 NDS::RunFrame()
 
     // Ensure the last audio samples produced for this frame are available to the frontend immediately
     SPU.BufferAudio();
+#ifdef MELONDS_NDS_ONLY
+    // Counters nobody looks at must not run out of range
+    CurCPU = 0;
+    RunTimers(0);
+    RunTimers(1);
+#endif
 
     // In the context of TASes, frame count is traditionally the primary measure of emulated time,
     // so it needs to be tracked even if NDS is powered off.
@@ -1153,11 +1386,26 @@ void NDS::ScheduleEvent(u32 id, bool periodic, s32 delay, u32 funcid, u32 param)
 
     SchedListMask |= (1<<id);
 
+#ifdef MELONDS_NDS_ONLY
+    NextEventTime = std::min(NextEventTime, evt.Timestamp);
+#endif
     Reschedule(evt.Timestamp);
 }
 
+#ifdef MELONDS_NDS_ONLY
+void NDS::AdvanceEvent(u32 id, u64 time)
+{
+    SchedList[id].Timestamp = time;
+    NextEventTime = std::min(NextEventTime, time);
+    Reschedule(time);
+}
+#endif
+
 void NDS::CancelEvent(u32 id)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (SchedList[id].Timestamp == NextEventTime) NextEventTime = 0;
+#endif
     SchedListMask &= ~(1<<id);
 }
 
@@ -1293,6 +1541,10 @@ void NDS::SetExMemCnt(u32 cpu, u16 val, u16 mask)
 
 void NDS::MapSharedWRAM(u8 val)
 {
+#ifdef __SYMBIAN32__
+    ++belle::jit::generation[0];
+    ++belle::jit::generation[1];
+#endif
     if (val == WRAMCnt)
         return;
 
@@ -1413,10 +1665,34 @@ void NDS::UpdateIRQ(u32 cpu)
     }
 }
 
+void NDS::SetIE(u32 cpu, u32 val)
+{
+#ifdef MELONDS_NDS_ONLY
+    const bool lines = val & ~IE[cpu] & (1 << IRQ_HBlank);
+    if (lines) GPU.Sync(); // with the HBlanks nobody waited for
+#endif
+    IE[cpu] = val;
+    UpdateIRQ(cpu);
+#ifdef MELONDS_NDS_ONLY
+    if (lines) GPU.Replan();
+#endif
+}
+
 void NDS::SetIRQ(u32 cpu, u32 irq)
 {
     IF[cpu] |= (1 << irq);
     UpdateIRQ(cpu);
+#ifdef MELONDS_NDS_ONLY
+    // Let a sleeping ARM7 react to the ARM9 right away
+    if (cpu == 1 && CurCPU == 0 && ARM7.Halted == 1 && HaltInterrupted(1))
+        ARM9Target = std::min(ARM9Target, std::max(ARM9Timestamp, (SysTimestamp + 1) << ARM9ClockShift));
+    // and a sleeping ARM9 to the ARM7
+    if (cpu == 0 && CurCPU == 1 && ARM9.Halted == 1 && HaltInterrupted(0))
+    {
+        ARM9Woken = true;
+        ARM7Target = std::min(ARM7Target, ARM7Timestamp);
+    }
+#endif
 
     if ((cpu == 1) && (CPUStop & CPUStop_Sleep))
     {
@@ -1497,11 +1773,13 @@ void NDS::GXFIFOStall()
         DMAs[1].StallIfRunning();
         DMAs[2].StallIfRunning();
         DMAs[3].StallIfRunning();
+#ifndef MELONDS_NDS_ONLY
         if (ConsoleType == 1)
         {
             auto& dsi = dynamic_cast<melonDS::DSi&>(*this);
             dsi.StallNDMAs();
         }
+#endif
     }
 }
 
@@ -1654,6 +1932,13 @@ void NDS::HandleTimerOverflow(u32 tid)
     Timer* timer = &Timers[tid];
 
     timer->Counter += (timer->Reload << 10);
+#ifdef MELONDS_NDS_ONLY
+    if (tid == 7 && TimerMuted)
+    {
+        TimerMuted--;
+        return;
+    }
+#endif
     if (timer->Cnt & (1<<6))
         SetIRQ(tid >> 2, IRQ_Timer0 + (tid & 0x3));
 
@@ -1710,7 +1995,31 @@ void NDS::RunTimers(u32 cpu)
     if (timermask & 0x8) RunTimer((cpu<<2)+3, cycles);
 
     TimerTimestamp[cpu] += cycles;
+#ifdef MELONDS_NDS_ONLY
+    UpdateTimerDeadline(cpu);
+#endif
 }
+
+#ifdef MELONDS_NDS_ONLY
+void NDS::UpdateTimerDeadline(u32 cpu)
+{
+    u64 next = UINT64_MAX;
+    for (u32 i = 0; i < 4; i++)
+    {
+        if (!(TimerCheckMask[cpu] & (1 << i))) continue;
+        const Timer& timer = Timers[(cpu << 2) + i];
+        // Without an IRQ or a chained timer an overflow only matters to
+        // whoever reads the counter.
+        if (!(timer.Cnt & (1<<6)) &&
+            (i == 3 || (Timers[(cpu << 2) + i + 1].Cnt & 0x84) != 0x84)) continue;
+        u32 left = (1u << 26) - timer.Counter;
+        if (cpu == 1 && i == 3)
+            left += TimerMuted * ((0x10000u - timer.Reload) << 10);
+        next = std::min(next, TimerTimestamp[cpu] + ((left + (1u << timer.CycleShift) - 1) >> timer.CycleShift));
+    }
+    TimerDeadline[cpu] = next;
+}
+#endif
 
 const s32 TimerPrescaler[4] = {0, 6, 8, 10};
 
@@ -1730,6 +2039,9 @@ void NDS::TimerStart(u32 id, u16 cnt)
 
     RunTimers(id>>2);
 
+#ifdef MELONDS_NDS_ONLY
+    if (id == 7) TimerMuted = 0;
+#endif
     timer->Cnt = cnt;
     timer->CycleShift = 10 - TimerPrescaler[cnt & 0x03];
 
@@ -1742,6 +2054,10 @@ void NDS::TimerStart(u32 id, u16 cnt)
         TimerCheckMask[id>>2] |= 0x01 << (id&0x3);
     else
         TimerCheckMask[id>>2] &= ~(0x01 << (id&0x3));
+#ifdef MELONDS_NDS_ONLY
+    UpdateTimerDeadline(id>>2);
+    Reschedule(TimerDeadline[id>>2]);
+#endif
 }
 
 
@@ -1791,6 +2107,9 @@ void NDS::StopDMAs(u32 cpu, u32 mode)
 void NDS::DivDone(u32 param)
 {
     DivCnt &= ~0xC000;
+#ifdef MELONDS_NDS_ONLY
+    DivPending = false;
+#endif
 
     switch (DivCnt & 0x0003)
     {
@@ -1810,8 +2129,9 @@ void NDS::DivDone(u32 param)
             }
             else
             {
-                *(s64*)&DivQuotient[0] = (s64)(num / den);
-                *(s64*)&DivRemainder[0] = (s64)(num % den);
+                const s32 quotient = (s32)((double)num / (double)den); // exact, see Quotient32
+                *(s64*)&DivQuotient[0] = (s64)quotient;
+                *(s64*)&DivRemainder[0] = (s64)(num - quotient * den);
             }
         }
         break;
@@ -1831,6 +2151,12 @@ void NDS::DivDone(u32 param)
                 *(s64*)&DivQuotient[0] = 0x8000000000000000;
                 *(s64*)&DivRemainder[0] = 0;
             }
+#ifdef __SYMBIAN32__
+            else if (belle::math_unit::Divide(num, den, *(s64*)DivQuotient, *(s64*)DivRemainder))
+            {
+                // Result becomes visible at the original scheduled event.
+            }
+#endif
             else
             {
                 *(s64*)&DivQuotient[0] = (s64)(num / den);
@@ -1853,6 +2179,11 @@ void NDS::DivDone(u32 param)
                 *(s64*)&DivQuotient[0] = 0x8000000000000000;
                 *(s64*)&DivRemainder[0] = 0;
             }
+#ifdef __SYMBIAN32__
+            else if (belle::math_unit::Divide64(num, den, *(s64*)DivQuotient, *(s64*)DivRemainder))
+            {
+            }
+#endif
             else
             {
                 *(s64*)&DivQuotient[0] = (s64)(num / den);
@@ -1866,11 +2197,65 @@ void NDS::DivDone(u32 param)
         DivCnt |= 0x4000;
 }
 
+#ifdef MELONDS_NDS_ONLY
+// The unit works on demand: results appear when somebody looks at them.
+u32 NDS::ReadMath(u32 addr)
+{
+    // Only the results have to wait for the calculation.
+    if (addr - 0x040002A0 < 0x10)
+    {
+        if (DivPending) DivDone(0);
+    }
+    else if (addr - 0x040002B4 < 4 && SqrtPending) SqrtDone(0);
+
+    switch (addr & ~3u)
+    {
+    case 0x04000280:
+        return (DivCnt & ~0xC000) | (DivDenominator[0] | DivDenominator[1] ? 0 : 0x4000);
+    case 0x04000290: return DivNumerator[0];
+    case 0x04000294: return DivNumerator[1];
+    case 0x04000298: return DivDenominator[0];
+    case 0x0400029C: return DivDenominator[1];
+    case 0x040002A0: return DivQuotient[0];
+    case 0x040002A4: return DivQuotient[1];
+    case 0x040002A8: return DivRemainder[0];
+    case 0x040002AC: return DivRemainder[1];
+    case 0x040002B0: return SqrtCnt & ~0x8000;
+    case 0x040002B4: return SqrtRes;
+    case 0x040002B8: return SqrtVal[0];
+    case 0x040002BC: return SqrtVal[1];
+    }
+    return 0;
+}
+
+// Operands and controls
+void NDS::WriteMath(u32 addr, u32 val)
+{
+    switch (addr & ~3u)
+    {
+    case 0x04000280: DivCnt = val; break;
+    case 0x04000290: DivNumerator[0] = val; break;
+    case 0x04000294: DivNumerator[1] = val; break;
+    case 0x04000298: DivDenominator[0] = val; break;
+    case 0x0400029C: DivDenominator[1] = val; break;
+    case 0x040002B0: SqrtCnt = val; SqrtPending = true; return;
+    case 0x040002B8: SqrtVal[0] = val; SqrtPending = true; return;
+    case 0x040002BC: SqrtVal[1] = val; SqrtPending = true; return;
+    default: return;
+    }
+    DivPending = true;
+}
+#endif
+
 void NDS::StartDiv()
 {
+#ifdef MELONDS_NDS_ONLY
+    DivPending = true;
+#else
     CancelEvent(Event_Div);
     DivCnt |= 0x8000;
     ScheduleEvent(Event_Div, false, ((DivCnt&0x3)==0) ? 18:34, 0, 0);
+#endif
 }
 
 // http://stackoverflow.com/questions/1100090/looking-for-an-efficient-integer-square-root-algorithm-for-arm-thumb2
@@ -1883,6 +2268,9 @@ void NDS::SqrtDone(u32 param)
     u32 nbits, topshift;
 
     SqrtCnt &= ~0x8000;
+#ifdef MELONDS_NDS_ONLY
+    SqrtPending = false;
+#endif
 
     if (SqrtCnt & 0x0001)
     {
@@ -1897,6 +2285,10 @@ void NDS::SqrtDone(u32 param)
         topshift = 30;
     }
 
+#ifdef __SYMBIAN32__
+    SqrtRes = belle::math_unit::Root(val);
+    return;
+#endif
     for (u32 i = 0; i < nbits; i++)
     {
         rem = (rem << 2) + ((val >> topshift) & 0x3);
@@ -1916,9 +2308,13 @@ void NDS::SqrtDone(u32 param)
 
 void NDS::StartSqrt()
 {
+#ifdef MELONDS_NDS_ONLY
+    SqrtPending = true;
+#else
     CancelEvent(Event_Sqrt);
     SqrtCnt |= 0x8000;
     ScheduleEvent(Event_Sqrt, false, 13, 0, 0);
+#endif
 }
 
 
@@ -2160,6 +2556,9 @@ void NDS::ARM9Write8(u32 addr, u8 val)
     switch (addr & 0xFF000000)
     {
     case 0x02000000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.main[(addr & MainRAMMask) >> 12], addr);
+#endif
         JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
         *(u8*)&MainRAM[addr & MainRAMMask] = val;
         return;
@@ -2167,6 +2566,9 @@ void NDS::ARM9Write8(u32 addr, u8 val)
     case 0x03000000:
         if (SWRAM_ARM9.Mem)
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.shared[((SWRAM_ARM9.Mem - SharedWRAM) + (addr & SWRAM_ARM9.Mask)) >> 12], addr);
+#endif
             JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_SharedWRAM>(addr);
             *(u8*)&SWRAM_ARM9.Mem[addr & SWRAM_ARM9.Mask] = val;
         }
@@ -2201,6 +2603,9 @@ void NDS::ARM9Write16(u32 addr, u16 val)
     switch (addr & 0xFF000000)
     {
     case 0x02000000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.main[(addr & MainRAMMask) >> 12], addr);
+#endif
         JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
         *(u16*)&MainRAM[addr & MainRAMMask] = val;
         return;
@@ -2208,6 +2613,9 @@ void NDS::ARM9Write16(u32 addr, u16 val)
     case 0x03000000:
         if (SWRAM_ARM9.Mem)
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.shared[((SWRAM_ARM9.Mem - SharedWRAM) + (addr & SWRAM_ARM9.Mask)) >> 12], addr);
+#endif
             JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_SharedWRAM>(addr);
             *(u16*)&SWRAM_ARM9.Mem[addr & SWRAM_ARM9.Mask] = val;
         }
@@ -2261,6 +2669,9 @@ void NDS::ARM9Write32(u32 addr, u32 val)
     switch (addr & 0xFF000000)
     {
     case 0x02000000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.main[(addr & MainRAMMask) >> 12], addr);
+#endif
         JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
         *(u32*)&MainRAM[addr & MainRAMMask] = val;
         return ;
@@ -2268,6 +2679,9 @@ void NDS::ARM9Write32(u32 addr, u32 val)
     case 0x03000000:
         if (SWRAM_ARM9.Mem)
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.shared[((SWRAM_ARM9.Mem - SharedWRAM) + (addr & SWRAM_ARM9.Mask)) >> 12], addr);
+#endif
             JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_SharedWRAM>(addr);
             *(u32*)&SWRAM_ARM9.Mem[addr & SWRAM_ARM9.Mask] = val;
         }
@@ -2556,6 +2970,9 @@ void NDS::ARM7Write8(u32 addr, u8 val)
     {
     case 0x02000000:
     case 0x02800000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.main[(addr & MainRAMMask) >> 12], addr);
+#endif
         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
         *(u8*)&MainRAM[addr & MainRAMMask] = val;
         return;
@@ -2563,18 +2980,27 @@ void NDS::ARM7Write8(u32 addr, u8 val)
     case 0x03000000:
         if (SWRAM_ARM7.Mem)
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.shared[((SWRAM_ARM7.Mem - SharedWRAM) + (addr & SWRAM_ARM7.Mask)) >> 12], addr);
+#endif
             JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_SharedWRAM>(addr);
             *(u8*)&SWRAM_ARM7.Mem[addr & SWRAM_ARM7.Mask] = val;
             return;
         }
         else
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.arm7[(addr >> 12) & 15], addr);
+#endif
             JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_WRAM7>(addr);
             *(u8*)&ARM7WRAM[addr & (ARM7WRAMSize - 1)] = val;
             return;
         }
 
     case 0x03800000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.arm7[(addr >> 12) & 15], addr);
+#endif
         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_WRAM7>(addr);
         *(u8*)&ARM7WRAM[addr & (ARM7WRAMSize - 1)] = val;
         return;
@@ -2615,6 +3041,9 @@ void NDS::ARM7Write16(u32 addr, u16 val)
     {
     case 0x02000000:
     case 0x02800000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.main[(addr & MainRAMMask) >> 12], addr);
+#endif
         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
         *(u16*)&MainRAM[addr & MainRAMMask] = val;
         return;
@@ -2622,18 +3051,27 @@ void NDS::ARM7Write16(u32 addr, u16 val)
     case 0x03000000:
         if (SWRAM_ARM7.Mem)
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.shared[((SWRAM_ARM7.Mem - SharedWRAM) + (addr & SWRAM_ARM7.Mask)) >> 12], addr);
+#endif
             JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_SharedWRAM>(addr);
             *(u16*)&SWRAM_ARM7.Mem[addr & SWRAM_ARM7.Mask] = val;
             return;
         }
         else
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.arm7[(addr >> 12) & 15], addr);
+#endif
             JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_WRAM7>(addr);
             *(u16*)&ARM7WRAM[addr & (ARM7WRAMSize - 1)] = val;
             return;
         }
 
     case 0x03800000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.arm7[(addr >> 12) & 15], addr);
+#endif
         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_WRAM7>(addr);
         *(u16*)&ARM7WRAM[addr & (ARM7WRAMSize - 1)] = val;
         return;
@@ -2685,6 +3123,9 @@ void NDS::ARM7Write32(u32 addr, u32 val)
     {
     case 0x02000000:
     case 0x02800000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.main[(addr & MainRAMMask) >> 12], addr);
+#endif
         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
         *(u32*)&MainRAM[addr & MainRAMMask] = val;
         return;
@@ -2692,18 +3133,27 @@ void NDS::ARM7Write32(u32 addr, u32 val)
     case 0x03000000:
         if (SWRAM_ARM7.Mem)
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.shared[((SWRAM_ARM7.Mem - SharedWRAM) + (addr & SWRAM_ARM7.Mask)) >> 12], addr);
+#endif
             JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_SharedWRAM>(addr);
             *(u32*)&SWRAM_ARM7.Mem[addr & SWRAM_ARM7.Mask] = val;
             return;
         }
         else
         {
+#ifdef __SYMBIAN32__
+            belle::jit::Touch(belle::jit::pages.arm7[(addr >> 12) & 15], addr);
+#endif
             JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_WRAM7>(addr);
             *(u32*)&ARM7WRAM[addr & (ARM7WRAMSize - 1)] = val;
             return;
         }
 
     case 0x03800000:
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.arm7[(addr >> 12) & 15], addr);
+#endif
         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_WRAM7>(addr);
         *(u32*)&ARM7WRAM[addr & (ARM7WRAMSize - 1)] = val;
         return;
@@ -2811,12 +3261,15 @@ bool NDS::ARM7GetMemRegion(u32 addr, bool write, MemRegion* region)
 
 u8 NDS::ARM9IORead8(u32 addr)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (addr - 0x04000280 < 0x40) return ReadMath(addr) >> ((addr & 3) * 8);
+#endif
     switch (addr)
     {
-    case 0x04000004: return GPU.DispStat[0] & 0xFF;
-    case 0x04000005: return GPU.DispStat[0] >> 8;
-    case 0x04000006: return GPU.VCount & 0xFF;
-    case 0x04000007: return GPU.VCount >> 8;
+    case 0x04000004: WATCH_LCD(); return GPU.DispStat[0] & 0xFF;
+    case 0x04000005: WATCH_LCD(); return GPU.DispStat[0] >> 8;
+    case 0x04000006: WATCH_LCD(); return GPU.VCount & 0xFF;
+    case 0x04000007: WATCH_LCD(); return GPU.VCount >> 8;
 
     case 0x04000064:
     case 0x04000065:
@@ -2902,10 +3355,13 @@ u8 NDS::ARM9IORead8(u32 addr)
 
 u16 NDS::ARM9IORead16(u32 addr)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (addr - 0x04000280 < 0x40) return ReadMath(addr) >> ((addr & 2) * 8);
+#endif
     switch (addr)
     {
-    case 0x04000004: return GPU.DispStat[0];
-    case 0x04000006: return GPU.VCount;
+    case 0x04000004: WATCH_LCD(); return GPU.DispStat[0];
+    case 0x04000006: WATCH_LCD(); return GPU.VCount;
 
     case 0x04000060: return GPU.GPU3D.Read16(addr);
     case 0x04000064:
@@ -3026,11 +3482,58 @@ u16 NDS::ARM9IORead16(u32 addr)
     return 0;
 }
 
+#ifdef __SYMBIAN32__
+// Only plain, side-effect-free fields from ARM9IORead32. A JIT read must
+// match the exact address and width. Timers, input, FIFOs and all device
+// writes still go through the bus and may reschedule the CPU.
+const void* NDS::ARM9ReadOnlyWords(u32 addr, u32 bytes) const
+{
+    if (bytes == 4)
+    {
+        switch (addr)
+        {
+        case 0x040001A4: return NDSCartSlots[0]->ROMStatus(0);
+        case 0x04000208: return &IME[0];
+        case 0x04000210: return &IE[0];
+        case 0x04000214: return &IF[0];
+        case 0x040002B4: return &SqrtRes;
+        }
+    }
+    if (bytes == 2)
+    {
+        switch (addr)
+        {
+        case 0x04000280: return &DivCnt;
+        case 0x040002B0: return &SqrtCnt;
+        default: return nullptr;
+        }
+    }
+    // Multi-register transfers can span two adjacent register pairs.
+    // Only use them when the physical layout matches the DS register map.
+    if (addr == 0x04000290 && (bytes == 12 || bytes == 16) &&
+        uintptr_t(DivDenominator) == uintptr_t(DivNumerator) + 8) return DivNumerator;
+    if ((addr & 3) || bytes > 8 - (addr & 4)) return nullptr;
+    const u32 idx = (addr & 4) >> 2;
+    switch (addr & ~4u)
+    {
+    case 0x04000290: return DivNumerator + idx;
+    case 0x04000298: return DivDenominator + idx;
+    case 0x040002A0: return DivQuotient + idx;
+    case 0x040002A8: return DivRemainder + idx;
+    case 0x040002B8: return SqrtVal + idx;
+    default: return nullptr;
+    }
+}
+#endif
+
 u32 NDS::ARM9IORead32(u32 addr)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (addr - 0x04000280 < 0x40) return ReadMath(addr);
+#endif
     switch (addr)
     {
-    case 0x04000004: return GPU.DispStat[0] | (GPU.VCount << 16);
+    case 0x04000004: WATCH_LCD(); return GPU.DispStat[0] | (GPU.VCount << 16);
 
     case 0x04000060: return GPU.GPU3D.Read32(addr);
     case 0x04000064:
@@ -3302,13 +3805,13 @@ void NDS::ARM9IOWrite16(u32 addr, u16 val)
     case 0x040000EC: DMA9Fill[3] = (DMA9Fill[3] & 0xFFFF0000) | val; return;
     case 0x040000EE: DMA9Fill[3] = (DMA9Fill[3] & 0x0000FFFF) | (val << 16); return;
 
-    case 0x04000100: Timers[0].Reload = val; return;
+    case 0x04000100: RunTimers(0); Timers[0].Reload = val; return;
     case 0x04000102: TimerStart(0, val); return;
-    case 0x04000104: Timers[1].Reload = val; return;
+    case 0x04000104: RunTimers(0); Timers[1].Reload = val; return;
     case 0x04000106: TimerStart(1, val); return;
-    case 0x04000108: Timers[2].Reload = val; return;
+    case 0x04000108: RunTimers(0); Timers[2].Reload = val; return;
     case 0x0400010A: TimerStart(2, val); return;
-    case 0x0400010C: Timers[3].Reload = val; return;
+    case 0x0400010C: RunTimers(0); Timers[3].Reload = val; return;
     case 0x0400010E: TimerStart(3, val); return;
 
     case 0x04000132:
@@ -3385,8 +3888,8 @@ void NDS::ARM9IOWrite16(u32 addr, u16 val)
         return;
 
     case 0x04000208: IME[0] = val & 0x1; UpdateIRQ(0); return;
-    case 0x04000210: IE[0] = (IE[0] & 0xFFFF0000) | val; UpdateIRQ(0); return;
-    case 0x04000212: IE[0] = (IE[0] & 0x0000FFFF) | (val << 16); UpdateIRQ(0); return;
+    case 0x04000210: SetIE(0, (IE[0] & 0xFFFF0000) | val); return;
+    case 0x04000212: SetIE(0, (IE[0] & 0x0000FFFF) | (val << 16)); return;
     // TODO: what happens when writing to IF this way??
     case 0x04000214: IF[0] &= ~val; GPU.GPU3D.CheckFIFOIRQ(); UpdateIRQ(0); return;
     case 0x04000216: IF[0] &= ~(val<<16); GPU.GPU3D.CheckFIFOIRQ(); UpdateIRQ(0); return;
@@ -3480,18 +3983,22 @@ void NDS::ARM9IOWrite32(u32 addr, u32 val)
     case 0x040000EC: DMA9Fill[3] = val; return;
 
     case 0x04000100:
+        RunTimers(0);
         Timers[0].Reload = val & 0xFFFF;
         TimerStart(0, val>>16);
         return;
     case 0x04000104:
+        RunTimers(0);
         Timers[1].Reload = val & 0xFFFF;
         TimerStart(1, val>>16);
         return;
     case 0x04000108:
+        RunTimers(0);
         Timers[2].Reload = val & 0xFFFF;
         TimerStart(2, val>>16);
         return;
     case 0x0400010C:
+        RunTimers(0);
         Timers[3].Reload = val & 0xFFFF;
         TimerStart(3, val>>16);
         return;
@@ -3548,7 +4055,7 @@ void NDS::ARM9IOWrite32(u32 addr, u32 val)
         return;
 
     case 0x04000208: IME[0] = val & 0x1; UpdateIRQ(0); return;
-    case 0x04000210: IE[0] = val; UpdateIRQ(0); return;
+    case 0x04000210: SetIE(0, val); return;
     case 0x04000214: IF[0] &= ~val; GPU.GPU3D.CheckFIFOIRQ(); UpdateIRQ(0); return;
 
     case 0x04000240:
@@ -3640,10 +4147,10 @@ u8 NDS::ARM7IORead8(u32 addr)
 {
     switch (addr)
     {
-    case 0x04000004: return GPU.DispStat[1] & 0xFF;
-    case 0x04000005: return GPU.DispStat[1] >> 8;
-    case 0x04000006: return GPU.VCount & 0xFF;
-    case 0x04000007: return GPU.VCount >> 8;
+    case 0x04000004: WATCH_LCD(); return GPU.DispStat[1] & 0xFF;
+    case 0x04000005: WATCH_LCD(); return GPU.DispStat[1] >> 8;
+    case 0x04000006: WATCH_LCD(); return GPU.VCount & 0xFF;
+    case 0x04000007: WATCH_LCD(); return GPU.VCount >> 8;
 
     case 0x04000130: return KeyInput & 0xFF;
     case 0x04000131: return (KeyInput >> 8) & 0xFF;
@@ -3680,6 +4187,7 @@ u8 NDS::ARM7IORead8(u32 addr)
 
     if (addr >= 0x04000400 && addr < 0x04000520)
     {
+        SPU.Touch(ARM7Timestamp);
         return SPU.Read8(addr);
     }
 
@@ -3692,8 +4200,8 @@ u16 NDS::ARM7IORead16(u32 addr)
 {
     switch (addr)
     {
-    case 0x04000004: return GPU.DispStat[1];
-    case 0x04000006: return GPU.VCount;
+    case 0x04000004: WATCH_LCD(); return GPU.DispStat[1];
+    case 0x04000006: WATCH_LCD(); return GPU.VCount;
 
     case 0x040000B8: return DMAs[4].Cnt & 0xFFFF;
     case 0x040000BA: return DMAs[4].Cnt >> 16;
@@ -3755,6 +4263,7 @@ u16 NDS::ARM7IORead16(u32 addr)
 
     if (addr >= 0x04000400 && addr < 0x04000520)
     {
+        SPU.Touch(ARM7Timestamp);
         return SPU.Read16(addr);
     }
 
@@ -3767,7 +4276,7 @@ u32 NDS::ARM7IORead32(u32 addr)
 {
     switch (addr)
     {
-    case 0x04000004: return GPU.DispStat[1] | (GPU.VCount << 16);
+    case 0x04000004: WATCH_LCD(); return GPU.DispStat[1] | (GPU.VCount << 16);
 
     case 0x040000B0: return DMAs[4].SrcAddr;
     case 0x040000B4: return DMAs[4].DstAddr;
@@ -3834,6 +4343,7 @@ u32 NDS::ARM7IORead32(u32 addr)
 
     if (addr >= 0x04000400 && addr < 0x04000520)
     {
+        SPU.Touch(ARM7Timestamp);
         return SPU.Read32(addr);
     }
 
@@ -3936,6 +4446,7 @@ void NDS::ARM7IOWrite8(u32 addr, u8 val)
 
     if (addr >= 0x04000400 && addr < 0x04000520)
     {
+        SPU.Touch(ARM7Timestamp);
         SPU.Write8(addr, val);
         return;
     }
@@ -3959,13 +4470,13 @@ void NDS::ARM7IOWrite16(u32 addr, u16 val)
     case 0x040000DC: DMAs[7].WriteCnt((DMAs[7].Cnt & 0xFFFF0000) | val); return;
     case 0x040000DE: DMAs[7].WriteCnt((DMAs[7].Cnt & 0x0000FFFF) | (val << 16)); return;
 
-    case 0x04000100: Timers[4].Reload = val; return;
+    case 0x04000100: RunTimers(1); Timers[4].Reload = val; return;
     case 0x04000102: TimerStart(4, val); return;
-    case 0x04000104: Timers[5].Reload = val; return;
+    case 0x04000104: RunTimers(1); Timers[5].Reload = val; return;
     case 0x04000106: TimerStart(5, val); return;
-    case 0x04000108: Timers[6].Reload = val; return;
+    case 0x04000108: RunTimers(1); Timers[6].Reload = val; return;
     case 0x0400010A: TimerStart(6, val); return;
-    case 0x0400010C: Timers[7].Reload = val; return;
+    case 0x0400010C: RunTimers(1); Timers[7].Reload = val; return;
     case 0x0400010E: TimerStart(7, val); return;
 
     case 0x04000132: KeyCnt[1] = val; return;
@@ -4055,8 +4566,8 @@ void NDS::ARM7IOWrite16(u32 addr, u16 val)
         return;
 
     case 0x04000208: IME[1] = val & 0x1; UpdateIRQ(1); return;
-    case 0x04000210: IE[1] = (IE[1] & 0xFFFF0000) | val; UpdateIRQ(1); return;
-    case 0x04000212: IE[1] = (IE[1] & 0x0000FFFF) | (val << 16); UpdateIRQ(1); return;
+    case 0x04000210: SetIE(1, (IE[1] & 0xFFFF0000) | val); return;
+    case 0x04000212: SetIE(1, (IE[1] & 0x0000FFFF) | (val << 16)); return;
     // TODO: what happens when writing to IF this way??
 
     case 0x04000300:
@@ -4078,12 +4589,18 @@ void NDS::ARM7IOWrite16(u32 addr, u16 val)
 
     case 0x04000308:
         if (ARM7BIOSProt == 0)
+        {
+#ifdef __SYMBIAN32__
+            ++belle::jit::generation[1];
+#endif
             ARM7BIOSProt = val & 0xFFFE;
+        }
         return;
     }
 
     if (addr >= 0x04000400 && addr < 0x04000520)
     {
+        SPU.Touch(ARM7Timestamp);
         SPU.Write16(addr, val);
         return;
     }
@@ -4114,18 +4631,22 @@ void NDS::ARM7IOWrite32(u32 addr, u32 val)
     case 0x040000DC: DMAs[7].WriteCnt(val); return;
 
     case 0x04000100:
+        RunTimers(1);
         Timers[4].Reload = val & 0xFFFF;
         TimerStart(4, val>>16);
         return;
     case 0x04000104:
+        RunTimers(1);
         Timers[5].Reload = val & 0xFFFF;
         TimerStart(5, val>>16);
         return;
     case 0x04000108:
+        RunTimers(1);
         Timers[6].Reload = val & 0xFFFF;
         TimerStart(6, val>>16);
         return;
     case 0x0400010C:
+        RunTimers(1);
         Timers[7].Reload = val & 0xFFFF;
         TimerStart(7, val>>16);
         return;
@@ -4187,7 +4708,7 @@ void NDS::ARM7IOWrite32(u32 addr, u32 val)
         return;
 
     case 0x04000208: IME[1] = val & 0x1; UpdateIRQ(1); return;
-    case 0x04000210: IE[1] = val; UpdateIRQ(1); return;
+    case 0x04000210: SetIE(1, val); return;
     case 0x04000214: IF[1] &= ~val; UpdateIRQ(1); return;
 
     case 0x04000304:
@@ -4202,7 +4723,12 @@ void NDS::ARM7IOWrite32(u32 addr, u32 val)
 
     case 0x04000308:
         if (ARM7BIOSProt == 0)
+        {
+#ifdef __SYMBIAN32__
+            ++belle::jit::generation[1];
+#endif
             ARM7BIOSProt = val & 0xFFFE;
+        }
         return;
 
     case 0x04100010:
@@ -4212,6 +4738,7 @@ void NDS::ARM7IOWrite32(u32 addr, u32 val)
 
     if (addr >= 0x04000400 && addr < 0x04000520)
     {
+        SPU.Touch(ARM7Timestamp);
         SPU.Write32(addr, val);
         return;
     }

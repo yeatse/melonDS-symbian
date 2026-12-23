@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "types.h"
+#include <cstdint>
+
+namespace belle::jit {
+using namespace melonDS;
+
+// Both CPUs, DMA and native stores address the same backing page. The
+// notebook is indexed by offset in the physical allocation, never by guest
+// virtual page. Multiple writes coalesce until a fetch observes the page.
+struct CodePage {
+    u32 dirty, serial;
+    u32 code; // one bit for each 128 bytes that hold translated code
+};
+struct CodePages {
+    CodePage main[4096], arm7[16], shared[8], itcm[8];
+    CodePage bios7[4], bios9;
+    template <class DS> CodePage *Locate(DS &ds, const void *p) {
+        const auto q = reinterpret_cast<uintptr_t>(p);
+        const auto m = q - reinterpret_cast<uintptr_t>(ds.MainRAM);
+        if (m <= ds.MainRAMMask)
+            return &main[m >> 12];
+        const auto w = q - reinterpret_cast<uintptr_t>(ds.ARM7WRAM);
+        if (w < 65536)
+            return &arm7[w >> 12];
+        const auto s = q - reinterpret_cast<uintptr_t>(ds.SharedWRAM);
+        if (s < 32768)
+            return &shared[s >> 12];
+        const auto i = q - reinterpret_cast<uintptr_t>(ds.ARM9.ITCM);
+        if (i < 32768)
+            return &itcm[i >> 12];
+        // BIOS writes can only replace the whole image. SetARM*BIOS
+        // retires these mappings through the corresponding generation.
+        const auto r = q - reinterpret_cast<uintptr_t>(ds.GetARM7BIOS().data());
+        if (r < 16384)
+            return &bios7[r >> 12];
+        if (q - reinterpret_cast<uintptr_t>(ds.GetARM9BIOS().data()) < 4096)
+            return &bios9;
+        return nullptr; // DTCM cannot be a code fetch
+    }
+};
+extern CodePages pages;
+// Counts the changes of each CPU's memory map: timing, protection, TCMs and
+// whole images. The recompiler drops its page tables when it moves.
+extern u32 generation[2];
+} // namespace belle::jit
+namespace melonDS { class ARMv5; }
+namespace belle::rec {
+void Overwrite(unsigned page, melonDS::u32 granules);
+// Cycles that the ARM9 would spend on this interrupt now without any effect,
+// or 0 if its handler would do something.
+melonDS::u32 Unmoved(melonDS::ARMv5 &cpu, melonDS::u32 irq);
+}
+namespace belle::jit {
+// Every store of the core to memory that can hold code ends up here.
+inline void Touch(CodePage &page, u32 addr, u32 bytes = 4) {
+    page.dirty = 1;
+    if (__builtin_expect(page.code, 0)) {
+        const u32 first = (addr & 4095) >> 7, end = ((addr & 4095) + bytes - 1) >> 7, last = end < 32 ? end : 31;
+        const u32 mask = (~0u << first) & (~0u >> (31 - last));
+        if (page.code & mask)
+            rec::Overwrite(&page - reinterpret_cast<CodePage *>(&pages), mask);
+    }
+}
+} // namespace belle::jit

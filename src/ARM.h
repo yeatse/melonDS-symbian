@@ -229,7 +229,7 @@ protected:
     void GdbCheckC();
 };
 
-class ARMv5 : public ARM
+class ARMv5 final : public ARM
 {
 public:
     ARMv5(melonDS::NDS& nds, std::optional<GDBArgs> gdb, bool jit);
@@ -335,8 +335,10 @@ public:
     u32 DTCMBase, DTCMMask;
     s32 RegionCodeCycles;
 
-    u8 ITCM[ITCMPhysicalSize];
+    // Hot pointers must also fit an A32 base + immediate load.
     u8* DTCM;
+    u8* PU_Map;
+    alignas(4) u8 ITCM[ITCMPhysicalSize];
 
     u8 ICache[0x2000];
     u32 ICacheTags[64*4];
@@ -354,10 +356,6 @@ public:
     // 0=dataR 1=dataW 2=codeR 4=datacache 5=datawrite 6=codecache
     u8 PU_PrivMap[0x100000];
     u8 PU_UserMap[0x100000];
-
-    // games operate under system mode, generally
-    //#define PU_Map PU_PrivMap
-    u8* PU_Map;
 
     // code/16N/32N/32S
     u8 MemTimings[0x100000][4];
@@ -380,7 +378,7 @@ protected:
     void BusWrite32(u32 addr, u32 val) override;
 };
 
-class ARMv4 : public ARM
+class ARMv4 final : public ARM
 {
 public:
     ARMv4(melonDS::NDS& nds, std::optional<GDBArgs> gdb, bool jit);

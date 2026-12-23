@@ -24,6 +24,9 @@
 #include "GPU3D.h"
 #include "DMA_Timings.h"
 #include "Platform.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/cpu/jit_pages.h"
+#endif
 
 namespace melonDS
 {
@@ -114,6 +117,9 @@ void DMA::DoSavestate(Savestate* file)
 
 void DMA::WriteCnt(u32 val)
 {
+#ifdef MELONDS_NDS_ONLY
+    if (CPU == 0) NDS.GPU.Sync(); // with the steps that must not start it
+#endif
     u32 oldcnt = Cnt;
     Cnt = val;
 
@@ -149,6 +155,10 @@ void DMA::WriteCnt(u32 val)
             NDS.NDSCartSlots[0]->CheckDMA(CPU);
         else if (StartMode == 0x07)
             NDS.GPU.GPU3D.CheckFIFODMA();
+#ifdef MELONDS_NDS_ONLY
+        else if (StartMode == 0x02 || StartMode == 0x03)
+            NDS.GPU.Replan();
+#endif
 
         if (StartMode==0x06 || StartMode==0x13)
             Log(LogLevel::Warn, "UNIMPLEMENTED ARM%d DMA%d START MODE %02X, %08X->%08X\n", CPU?7:9, Num, StartMode, SrcAddr, DstAddr);
@@ -172,7 +182,12 @@ void DMA::Start()
             RemCount = countmask+1;
     }
 
+#ifdef MELONDS_NDS_ONLY
+    // The geometry engine never falls behind, so its FIFO takes everything
+    if (false)
+#else
     if (StartMode == 0x07 && RemCount > 112)
+#endif
         IterCount = 112;
     else
         IterCount = RemCount;
@@ -552,6 +567,103 @@ u32 DMA::UnitTimings7_32(bool burststart)
     }
 }
 
+#ifdef MELONDS_NDS_ONLY
+// Transfer up to the given number of units, at least one. The addresses and
+// counters are left to the caller, which adds the units returned.
+u32 DMA::Copy9(u32 units, u32 shift) noexcept
+{
+    const u32 low = (1 << shift) - 1;
+    const u32 src = CurSrcAddr & ~low, dst = CurDstAddr & ~low;
+    const u8* from = nullptr;
+    u32 bytes = units << shift;
+    u32 fill[128];
+
+    if (SrcAddrInc == 1)
+    {
+        if ((src >> 24) == 0x02)
+        {
+            const u32 at = src & NDS.MainRAMMask;
+            bytes = std::min(bytes, NDS.MainRAMMask + 1 - at);
+            from = NDS.MainRAM + at;
+        }
+        else if ((src >> 24) == 0x03 && NDS.SWRAM_ARM9.Mem)
+        {
+            const u32 at = src & NDS.SWRAM_ARM9.Mask;
+            bytes = std::min(bytes, NDS.SWRAM_ARM9.Mask + 1 - at);
+            from = NDS.SWRAM_ARM9.Mem + at;
+        }
+    }
+    else if (SrcAddrInc == 0 && units >= 4 && ((src >> 24) == 0x02 || (src - 0x040000E0) < 0x10))
+    {
+        // A fill. The transfer cannot change the source it comes from
+        // unless both are the same, which a fill of main RAM may do.
+        u32 value = shift == 2 ? NDS.ARM9Read32(src) : NDS.ARM9Read16(src) * 0x10001u;
+        if ((dst >> 24) != 0x04 && ((dst >> 24) != 0x02 || (src >> 24) != 0x02))
+        {
+            bytes = std::min<u32>(bytes, sizeof(fill));
+            for (u32 i = 0; i < (bytes + 3) >> 2; i++) fill[i] = value;
+            from = (const u8*)fill;
+        }
+    }
+
+    if (from)
+    {
+        if (DstAddrInc == 0)
+        {
+            if (shift == 2 && dst - 0x04000400 < 0x40)
+            {
+                auto& gx = NDS.GPU.GPU3D;
+                return gx.GeometryEnabled ? gx.FeedList((const u32*)from, bytes >> 2) : bytes >> 2;
+            }
+        }
+        else if (DstAddrInc == 1)
+        {
+            u8* to = nullptr;
+#ifdef __SYMBIAN32__
+            belle::jit::CodePage* page = nullptr;
+#endif
+            switch (dst >> 24)
+            {
+            case 0x02:
+                to = NDS.MainRAM + (dst & NDS.MainRAMMask);
+#ifdef __SYMBIAN32__
+                page = &belle::jit::pages.main[(dst & NDS.MainRAMMask) >> 12];
+#endif
+                bytes = std::min(bytes, 4096 - (dst & 4095));
+                break;
+            case 0x03:
+                if (!NDS.SWRAM_ARM9.Mem) break;
+                to = NDS.SWRAM_ARM9.Mem + (dst & NDS.SWRAM_ARM9.Mask);
+#ifdef __SYMBIAN32__
+                page = &belle::jit::pages.shared[((NDS.SWRAM_ARM9.Mem - NDS.SharedWRAM) + (dst & NDS.SWRAM_ARM9.Mask)) >> 12];
+#endif
+                bytes = std::min(bytes, 4096 - (dst & 4095));
+                break;
+            case 0x06:
+                bytes = std::min(bytes, 0x4000 - (dst & 0x3FFF));
+                NDS.GPU.WriteVRAMBlock(dst, from, bytes);
+                return bytes >> shift;
+            }
+            // An overlap repeats the first units, one at a time
+            if (to && (to <= from || to >= from + bytes))
+            {
+#ifdef __SYMBIAN32__
+                belle::jit::Touch(*page, dst, bytes);
+#endif
+                memmove(to, from, bytes);
+                return bytes >> shift;
+            }
+        }
+    }
+
+    if (shift == 2)
+        NDS.ARM9Write32(CurDstAddr, NDS.ARM9Read32(CurSrcAddr));
+    else
+        NDS.ARM9Write16(CurDstAddr, NDS.ARM9Read16(CurSrcAddr));
+    return 1;
+}
+#endif
+
 void DMA::Run9()
 {
     if (NDS.ARM9Timestamp >= NDS.ARM9Target) return;
@@ -562,6 +674,38 @@ void DMA::Run9()
     bool burststart = (Running == 2);
     Running = 1;
 
+#ifdef MELONDS_NDS_ONLY
+    // Whole runs of units at their average price. A run may end past the
+    // target by one unit, like a single transfer does.
+    const u32 shift = Cnt & (1<<26) ? 2 : 1;
+    const u32 srcrgn = NDS.ARM9Regions[CurSrcAddr >> 14], dstrgn = NDS.ARM9Regions[CurDstAddr >> 14];
+    u32 unit;
+    if (srcrgn == Mem9_MainRAM && dstrgn == Mem9_MainRAM)
+        unit = 7 + shift; // both sides pay for a burst every few units
+    else if (srcrgn == Mem9_MainRAM || dstrgn == Mem9_MainRAM)
+    {
+        const u32 other = NDS.ARM9MemTimings[(srcrgn == Mem9_MainRAM ? CurDstAddr : CurSrcAddr) >> 14][shift == 2 ? 7 : 5];
+        unit = std::max(other + 1, shift);
+        if (burststart) NDS.ARM9Timestamp += 6 << NDS.ARM9ClockShift;
+    }
+    else
+        unit = shift == 2 ? UnitTimings9_32(burststart) : UnitTimings9_16(burststart);
+    unit <<= NDS.ARM9ClockShift;
+    do
+    {
+        const u32 room = NDS.ARM9Target > NDS.ARM9Timestamp ? (u32)std::min<u64>(NDS.ARM9Target - NDS.ARM9Timestamp, 0x100000) : 1;
+        // Display lists stay in one piece
+        const bool commands = shift == 2 && DstAddrInc == 0 && CurDstAddr - 0x04000400 < 0x40;
+        const u32 want = commands ? IterCount : std::min(IterCount, (u32)((float)(room - 1) * (1.0f / (float)unit)) + 1);
+        const u32 done = Copy9(want, shift);
+        NDS.ARM9Timestamp += done * unit;
+        CurSrcAddr += (SrcAddrInc * (s32)done) << shift;
+        CurDstAddr += (DstAddrInc * (s32)done) << shift;
+        IterCount -= done;
+        RemCount -= done;
+    }
+    while (IterCount > 0 && !Stall && NDS.ARM9Timestamp < NDS.ARM9Target);
+#else
     if (!(Cnt & (1<<26)))
     {
         while (IterCount > 0 && !Stall)
@@ -596,6 +740,7 @@ void DMA::Run9()
             if (NDS.ARM9Timestamp >= NDS.ARM9Target) break;
         }
     }
+#endif
 
     Executing = false;
     Stall = false;

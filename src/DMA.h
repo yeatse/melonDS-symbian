@@ -47,6 +47,9 @@ public:
 
     void Run();
     void Run9();
+#ifdef MELONDS_NDS_ONLY
+    u32 Copy9(u32 units, u32 shift) noexcept;
+#endif
     void Run7();
 
     bool IsInMode(u32 mode) const noexcept

@@ -516,16 +516,32 @@ void RTC::ScheduleTimer(bool first)
 
     // the RTC clock runs at 32768Hz
     // cycles = 33513982 / 32768
+#ifdef MELONDS_NDS_ONLY
+    // Only a few clock counts have an effect: the start of a second, the
+    // minute flag, the alarm pulse and the edges of the square wave.
+    const u32 now = ClockCount & 0x3FF;
+    TimerSteps = now < 4 ? 4 - now : now < 256 ? 256 - now : 1024 - now;
+    // The square wave can run faster than that.
+    if ((State.StatusReg2 & 0x0F) == 1 || (State.StatusReg2 & 0x0F) == 5) TimerSteps = 1;
+    const s64 sysclock = s64(33513982) * TimerSteps + TimerError;
+    const s32 delay = s32(sysclock >> 15);
+    TimerError = s32(sysclock & 0x7FFF);
+#else
     s32 sysclock = 33513982 + TimerError;
     s32 delay = sysclock >> 15;
     TimerError = sysclock & 0x7FFF;
+#endif
 
     NDS.ScheduleEvent(Event_RTC, !first, delay, 0, 0);
 }
 
 void RTC::ClockTimer(u32 param)
 {
+#ifdef MELONDS_NDS_ONLY
+    ClockCount += TimerSteps;
+#else
     ClockCount++;
+#endif
 
     if (!(ClockCount & 0x7FFF))
     {

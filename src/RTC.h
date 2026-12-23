@@ -83,6 +83,7 @@ private:
 
     s32 TimerError;
     u32 ClockCount;
+    u32 TimerSteps = 1; // clock counts until the scheduled event
 
     void ResetState();
     void ScheduleTimer(bool first);

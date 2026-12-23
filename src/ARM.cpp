@@ -20,6 +20,10 @@
 #include <assert.h>
 #include <algorithm>
 #include "NDS.h"
+#ifdef __SYMBIAN32__
+#include "../symbian/cpu/jit_pages.h"
+#include "../symbian/cpu/rec_runtime.h"
+#endif
 #include "DSi.h"
 #include "ARM.h"
 #include "ARMInterpreter.h"
@@ -301,6 +305,90 @@ void ARMv5::JumpTo(u32 addr, bool restorecpsr)
         else                addr &= ~0x1;
     }
 
+#ifdef __SYMBIAN32__
+    // The ARM9 fetches two Thumb halfwords together. Even an aligned
+    // Thumb target pays the non-sequential cost on the first word.
+    // ITCM: both fetches take one cycle (CodeRead32). The prefetch abort
+    // check below passes for an executable page.
+    if (addr < ITCMSize && ITCMSize - addr >= 8 && (PU_Map[addr >> 12] & 4))
+    {
+        RegionCodeCycles = MemTimings[addr >> 12][0];
+        const u32 aligned = addr & ~3u;
+        const u32 region = R[15] >> 24;
+        if (addr & 1)
+        {
+            addr &= ~1u;
+            R[15] = addr + 2;
+            if ((addr >> 24) != region) SetupCodeMem(addr);
+            const auto* fetch = reinterpret_cast<const u32*>(&ITCM[aligned & (ITCMPhysicalSize - 1)]);
+            if (addr & 2)
+            {
+                NextInstr[0] = fetch[0] >> 16;
+                NextInstr[1] = *reinterpret_cast<const u32*>(&ITCM[(aligned + 4) & (ITCMPhysicalSize - 1)]);
+                Cycles += 2;
+            }
+            else
+            {
+                NextInstr[0] = fetch[0];
+                NextInstr[1] = fetch[0] >> 16;
+                Cycles += 1;
+            }
+            CodeCycles = 1;
+            CPSR |= 0x20;
+        }
+        else
+        {
+            addr = aligned;
+            R[15] = addr + 4;
+            if ((addr >> 24) != region) SetupCodeMem(addr);
+            NextInstr[0] = *reinterpret_cast<const u32*>(&ITCM[addr & (ITCMPhysicalSize - 1)]);
+            NextInstr[1] = *reinterpret_cast<const u32*>(&ITCM[(addr + 4) & (ITCMPhysicalSize - 1)]);
+            Cycles += 2;
+            CodeCycles = 1;
+            CPSR &= ~0x20u;
+        }
+        NDS.MonitorARM9Jump(addr);
+        return;
+    }
+    // Main RAM and the BIOS keep their code view while the PC stays in
+    // the same region.
+    const u32 target = addr >> 24;
+    if ((target == 2 || target == 0xff) && (R[15] >> 24) == target && addr >= ITCMSize &&
+        CodeMem.Mem && (PU_Map[addr >> 12] & 4) && (addr & CodeMem.Mask) <= CodeMem.Mask - 7)
+    {
+        const u32 aligned = addr & ~3u;
+        const auto* fetch = reinterpret_cast<const u32*>(CodeMem.Mem + (aligned & CodeMem.Mask));
+        RegionCodeCycles = MemTimings[addr >> 12][0];
+        CodeCycles = RegionCodeCycles == 0xff ? 3 : RegionCodeCycles;
+        Cycles += CodeCycles;
+        if (addr & 1)
+        {
+            addr &= ~1u;
+            R[15] = addr + 2;
+            CPSR |= 0x20;
+            if (!(addr & 2))
+            {
+                NextInstr[0] = fetch[0];
+                NextInstr[1] = fetch[0] >> 16;
+                NDS.MonitorARM9Jump(addr);
+                return;
+            }
+            NextInstr[0] = fetch[0] >> 16;
+        }
+        else
+        {
+            addr = aligned;
+            R[15] = addr + 4;
+            CPSR &= ~0x20u;
+            NextInstr[0] = fetch[0];
+        }
+        NextInstr[1] = fetch[1];
+        if (RegionCodeCycles == 0xff && (aligned & 31) != 28) CodeCycles = 1;
+        Cycles += CodeCycles;
+        NDS.MonitorARM9Jump(addr);
+        return;
+    }
+#endif
     // aging cart debug crap
     //if (addr == 0x0201764C) printf("capture test %d: R1=%08X\n", R[6], R[1]);
     //if (addr == 0x020175D8) printf("capture test %d: res=%08X\n", R[6], R[0]);
@@ -590,6 +678,11 @@ void ARM::CheckGdbIncoming()
 }
 
 template <CPUExecuteMode mode>
+#ifdef __SYMBIAN32__
+// Keep the two native dispatch loops out of RunFrame. Inlining both
+// cores into the scheduler makes all three share one spill frame.
+[[gnu::noinline]]
+#endif
 void ARMv5::Execute()
 {
     if constexpr (mode == CPUExecuteMode::InterpreterGDB)
@@ -614,6 +707,15 @@ void ARMv5::Execute()
         }
     }
 
+#ifdef __SYMBIAN32__
+    if (mode == CPUExecuteMode::Interpreter && belle::rec::active)
+    {
+        belle::rec::Run(*this);
+        if (Halted == 2)
+            Halted = 0;
+        return;
+    }
+#endif
     while (NDS.ARM9Timestamp < NDS.ARM9Target)
     {
 #ifdef JIT_ENABLED
@@ -687,8 +789,22 @@ void ARMv5::Execute()
                 // actually execute
                 if (CheckCondition(CurInstr >> 28))
                 {
-                    u32 icode = ((CurInstr >> 4) & 0xF) | ((CurInstr >> 16) & 0xFF0);
-                    ARMInterpreter::ARMInstrTable[icode](this);
+#ifdef __SYMBIAN32__
+                    // MSR CPSR_c in the same privileged mode only changes
+                    // the IRQ/FIQ masks. Mode switches still go through
+                    // UpdateMode. The normal IRQ check follows this op.
+                    if ((CurInstr & 0x0FFFFFF0) == 0x0121F000 && (CPSR & 31) != 16 &&
+                        ((R[CurInstr & 15] ^ CPSR) & 15) == 0 && (CPSR & 16))
+                    {
+                        CPSR = (CPSR & ~0xC0u) | (R[CurInstr & 15] & 0xC0);
+                        AddCycles_C();
+                    }
+                    else
+#endif
+                    {
+                        u32 icode = ((CurInstr >> 4) & 0xF) | ((CurInstr >> 16) & 0xFF0);
+                        ARMInterpreter::ARMInstrTable[icode](this);
+                    }
                 }
                 else if ((CurInstr & 0xFE000000) == 0xFA000000)
                 {
@@ -698,7 +814,6 @@ void ARMv5::Execute()
                     AddCycles_C();
             }
 
-            // TODO optimize this shit!!!
             if (Halted)
             {
                 if (Halted == 1 && NDS.ARM9Timestamp < NDS.ARM9Target)
@@ -730,6 +845,11 @@ template void ARMv5::Execute<CPUExecuteMode::JIT>();
 #endif
 
 template <CPUExecuteMode mode>
+#ifdef __SYMBIAN32__
+// Keep the two native dispatch loops out of RunFrame. Inlining both
+// cores into the scheduler makes all three share one spill frame.
+[[gnu::noinline]]
+#endif
 void ARMv4::Execute()
 {
     if constexpr (mode == CPUExecuteMode::InterpreterGDB)
@@ -754,6 +874,15 @@ void ARMv4::Execute()
         }
     }
 
+#ifdef __SYMBIAN32__
+    if (mode == CPUExecuteMode::Interpreter && belle::rec::active)
+    {
+        belle::rec::Run(*this);
+        if (Halted == 2)
+            Halted = 0;
+        return;
+    }
+#endif
     while (NDS.ARM7Timestamp < NDS.ARM7Target)
     {
 #ifdef JIT_ENABLED
@@ -825,14 +954,27 @@ void ARMv4::Execute()
                 // actually execute
                 if (CheckCondition(CurInstr >> 28))
                 {
+#ifdef __SYMBIAN32__
+                    // MSR CPSR_c in the same privileged mode only changes
+                    // the IRQ/FIQ masks. Mode switches still go through
+                    // UpdateMode. The normal IRQ check follows this op.
+                    if ((CurInstr & 0x0FFFFFF0) == 0x0121F000 && (CPSR & 31) != 16 &&
+                        ((R[CurInstr & 15] ^ CPSR) & 15) == 0 && (CPSR & 16))
+                    {
+                        CPSR = (CPSR & ~0xC0u) | (R[CurInstr & 15] & 0xC0);
+                        AddCycles_C();
+                    }
+                    else
+#endif
+                    {
                     u32 icode = ((CurInstr >> 4) & 0xF) | ((CurInstr >> 16) & 0xFF0);
                     ARMInterpreter::ARMInstrTable[icode](this);
+                    }
                 }
                 else
                     AddCycles_C();
             }
 
-            // TODO optimize this shit!!!
             if (Halted)
             {
                 if (Halted == 1 && NDS.ARM7Timestamp < NDS.ARM7Target)
@@ -856,6 +998,7 @@ void ARMv4::Execute()
     if (Halted == 2)
         Halted = 0;
 
+#ifndef MELONDS_NDS_ONLY
     if (Halted == 4)
     {
         assert(NDS.ConsoleType == 1);
@@ -863,6 +1006,7 @@ void ARMv4::Execute()
         dsi.SoftReset();
         Halted = 2;
     }
+#endif
 }
 
 template void ARMv4::Execute<CPUExecuteMode::Interpreter>();
@@ -1081,6 +1225,9 @@ void ARMv5::WriteMem(u32 addr, int size, u32 v)
 {
     if (addr < ITCMSize)
     {
+#ifdef __SYMBIAN32__
+        belle::jit::Touch(belle::jit::pages.itcm[(addr & (ITCMPhysicalSize - 1)) >> 12], addr);
+#endif
         if (size == 8) *(u8*)&ITCM[addr & (ITCMPhysicalSize - 1)] = (u8)v;
         else if (size == 16) *(u16*)&ITCM[addr & (ITCMPhysicalSize - 1)] = (u16)v;
         else if (size == 32) *(u32*)&ITCM[addr & (ITCMPhysicalSize - 1)] = (u32)v;
@@ -1285,11 +1432,21 @@ u8 ARMv4::BusRead8(u32 addr)
 
 u16 ARMv4::BusRead16(u32 addr)
 {
+#ifdef MELONDS_NDS_ONLY
+    // ARM7 code normally runs in its private 64 KiB WRAM mirror.
+    if ((addr >> 23) == 7)
+        return *reinterpret_cast<const u16*>(&NDS.ARM7WRAM[addr & 0xFFFE]);
+#endif
     return NDS.ARM7Read16(addr);
 }
 
 u32 ARMv4::BusRead32(u32 addr)
 {
+#ifdef MELONDS_NDS_ONLY
+    // ARM7 code normally runs in its private 64 KiB WRAM mirror.
+    if ((addr >> 23) == 7)
+        return *reinterpret_cast<const u32*>(&NDS.ARM7WRAM[addr & 0xFFFC]);
+#endif
     return NDS.ARM7Read32(addr);
 }
 
