@@ -187,7 +187,8 @@ their folder makes the package.
   the port with each blend state, alone and piled up. `PROBE_LIMITS=ON` also
   measures the limits of the compiler. A test writes `try`, then `good`,
   `refused` or `broken`; one that never returned is called `hung` at the next start.
-- `probes/cpu` (CPU Probe, `0xE23D540A`, `cpuprobe.txt`) takes half a minute and
-  measures caches, address translation and fetching, whether prefetch
-  instructions work, and whether a program can continue after an access fault.
-  EKA2L1 cannot execute the prefetch; set `PROBE_EMULATOR=ON` there.
+- `probes/cpu` (CPU Probe, `0xE23D540A`, `cpuprobe2.txt`) takes half a minute;
+  the screen is blue while it works and green at the end. It measures the clock,
+  the caches with an idle and a busy GPU, vertices that the GPU transforms, and
+  whether a program can go on after an access fault. That needs an SDK later
+  than 0.3.4; EKA2L1 ends the thread instead.

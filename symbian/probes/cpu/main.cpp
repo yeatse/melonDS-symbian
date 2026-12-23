@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Measures the memory system of the phone's ARM11 and what a program may do
-// there: caches, translation of addresses, prefetching, handlers for faults.
+// there: caches with and without a busy GPU, the clock, handlers for faults,
+// large chunks. gl.h adds the cost of vertices that the GPU transforms.
 // Everything risky runs in a thread of its own after a line in the report, so
-// the report tells what stopped it. The screen shows a note at the end.
-#include "../app/paths.h"
+// the report tells what stopped it. The screen is blue, and green at the end.
+#include "paths.h"
+#include <GLES2/gl2.h>
+#include "symbian/api/display/gles_window_context.h"
+#include "symbian/api/display/window_surface.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdint>
@@ -13,6 +17,7 @@
 #include <e32std.h>
 #include <f32file.h>
 #include <hal.h>
+#include <memory>
 
 namespace {
 using u32 = std::uint32_t;
@@ -81,9 +86,29 @@ void Clock() {
     HAL::Get(HAL::ECPUSpeed, khz);
     Log("clock: one add %u ps, HAL says %d kHz", ps, khz);
 }
+// The system may raise the clock only for a program that keeps the CPU busy.
+void Sustained() {
+    for (u32 i = 0; i < 1024; ++i)
+        code[i] = 0xe2800001;
+    code[1024] = Return;
+    Publish(1025);
+    const u32 begin = Now();
+    for (int round = 0; round < 12; ++round) {
+        const u32 start = Now();
+        u32 calls = 0, end;
+        do {
+            for (int i = 0; i < 64; ++i)
+                Call(code);
+            calls += 64;
+            end = Now();
+        } while (end - start < 250000);
+        Log("clock after %u ms: one add %u ps", (start - begin) / 1000,
+            u32(std::uint64_t(end - start) * 1000000 / (std::uint64_t(calls) * 1024)));
+    }
+}
 void Loads() {
     for (const bool random : {false, true})
-        for (u32 kb = 4; kb <= 4096; kb *= 2) {
+        for (u32 kb = 32; kb <= 1024; kb *= 2) {
             const u32 n = kb * 1024 / 32;
             Shuffle(n, random);
             for (u32 i = 0; i < n; ++i)
@@ -136,79 +161,19 @@ void Streams() {
         asm volatile("1: strh %1,[%0],#2\n subs %1,%1,#1\n bne 1b" : "+r"(p), "+r"(n) : : "cc", "memory");
     }));
 }
-void Fetches() {
-    for (u32 kind = 0; kind < 3; ++kind)
-        for (u32 kb = 4; kb <= 2048; kb *= 2) {
-            const u32 n = kb * 1024 / 32 - 1;
-            if (kind == 2) { // straight code
-                std::fill_n(code, n * Line, Nop);
-            } else {
-                Shuffle(n, kind);
-                if (kind) // the first one is the entry
-                    std::swap(order[0], *std::find(order, order + n, 0u));
-                for (u32 i = 0; i < n; ++i)
-                    code[order[i] * Line] = i + 1 < n ? Jump(order[i] * Line, order[i + 1] * Line)
-                                                      : Jump(order[i] * Line, n * Line);
-            }
-            code[n * Line] = Return;
-            Publish((n + 1) * Line);
-            const u32 repeat = std::max(1u, 4096 / n);
-            const u32 ps = Time(n * repeat, [&] { for (u32 i = 0; i < repeat; ++i) Call(code); });
-            Log("fetch %s %u KB: %u ps per line", kind == 0 ? "sequential jumps" : kind ? kind == 1 ? "random jumps" : "straight code" : "", kb, ps);
-        }
-}
-// Blocks of six lines in random order over 1 MB, like translated code. The
-// first line of each may ask for the next ones.
-void Prefetch(u32 kind) {
-    constexpr u32 Size = 6;
-    const u32 n = (1u << 20) / 32 / Size;
-    Shuffle(n, true);
-    std::swap(order[0], *std::find(order, order + n, 0u));
-    for (u32 i = 0; i < n; ++i) {
-        const u32 at = order[i] * Size * Line;
-        u32 *p = code + at;
-        std::fill_n(p, Size * Line, Nop);
-        const auto line = [&](u32 k) { return 0xe28f1000 | ((k * Line - 2) * 4); }; // add r1,pc,#..
-        switch (kind) {
-        case 1: // CP15 prefetch instruction cache line, one line
-        case 2: // three lines
-            p[0] = line(1);
-            p[1] = 0xee071f3d; // mcr p15,0,r1,c7,c13,1
-            if (kind == 2) {
-                p[2] = 0xe2811020;
-                p[3] = 0xee071f3d;
-                p[4] = 0xe2811020;
-                p[5] = 0xee071f3d;
-            }
-            break;
-        case 3: // the whole range
-            p[0] = line(1);
-            p[1] = 0xe2812000 | (Size - 2) * 32; // add r2,r1,#..
-            p[2] = 0xec412f1c; // mcrr p15,1,r2,r1,c12: end, start. ARM1136 only
-            break;
-        case 4: // data prefetch, helps if there is a second level
-            p[0] = line(1);
-            p[1] = 0xf5d1f000; // pld [r1]
-            p[2] = 0xf5d1f020;
-            p[3] = 0xf5d1f040;
-            p[4] = 0xf5d1f060;
-            break;
-        }
-        p[Size * Line - 1] = i + 1 < n ? Jump(at + Size * Line - 1, order[i + 1] * Size * Line) : Return;
-    }
-    Publish(n * Size * Line);
-    static const char *const names[] = {"no prefetch", "one line with MCR", "three lines with MCR", "range with MCRR", "PLD"};
-    const u32 ps = Time(n, [] { Call(code); });
-    Log("blocks of 6 lines, %s: %u ps each", names[kind], ps);
-}
-
+#include "gl.h"
 // --- faults ---------------------------------------------------------------
 u32 faultPc, faults, slot;
 u32 dump[96];
 bool patch;
+// The frames above the handler, which the compiler must not reason about.
+inline u32 *Stack() {
+    u32 *p;
+    asm volatile("mov %0, sp" : "=r"(p) : : "memory");
+    return p;
+}
 void Handler(TExcType type) {
-    volatile u32 here = 0;
-    const u32 *p = const_cast<const u32 *>(&here);
+    u32 *p = Stack();
     if (!faults++) {
         memcpy(dump, p, sizeof(dump));
         dump[0] = type;
@@ -218,7 +183,7 @@ void Handler(TExcType type) {
                 slot = i;
     }
     if (slot && patch)
-        const_cast<u32 *>(p)[slot] += 4;
+        p[slot] += 4;
     else
         User::Exit(77);
 }
@@ -243,6 +208,48 @@ void Fault(u32 address, const char *name) {
             Call(code, address, u32(result));
         Log("%s: %u ns each", name, Now() - start);
     }
+}
+// Enters the program the way the kernel does after a fault, with a frame of
+// its layout: shows that the startup code of the SDK hands it to the handler
+// and restores what the handler left there. Needs no fault.
+extern "C" int _E32Startup();
+u32 synthetic[8];
+extern "C" __attribute__((naked, noinline)) void Reenter(u32 *) {
+    asm("stmfd sp!, {r4-r11, lr}\n"
+        "mov r12, r0\n"
+        "mov r1, sp\n"          // the stack to go back to
+        "sub sp, sp, #84\n"
+        "mov r2, #0\n str r2, [sp, #0]\n mov r2, #1\n str r2, [sp, #4]\n"
+        "mov r2, #0\n str r2, [sp, #8]\n str r2, [sp, #12]\n"
+        "mrs r2, cpsr\n orr r2, r2, #0x60000000\n str r2, [sp, #16]\n"
+        "mov r2, #0x51\n str r2, [sp, #36]\n" // r4
+        "mov r2, #0x52\n str r2, [sp, #40]\n" // r5
+        "str r12, [sp, #44]\n"                 // r6
+        "str r1, [sp, #72]\n"                  // r13
+        "ldr r2, =0x12345678\n str r2, [sp, #80]\n" // pc, for the handler to replace
+        "mov r4, #4\n"
+        "b _E32Startup\n"
+        ".global ProbeResume\nProbeResume:\n"
+        "str r4, [r6]\n str r5, [r6, #4]\n mrs r0, cpsr\n str r0, [r6, #8]\n"
+        "ldmfd sp!, {r4-r11, pc}\n .ltorg\n");
+}
+extern "C" void ProbeResume();
+void SyntheticHandler(TExcType type) {
+    u32 *p = Stack();
+    synthetic[3] = type + 1;
+    for (int i = 0; i < 96; ++i)
+        if (p[i] == 0x12345678 && p[i - 11] == 0x51) {
+            p[i] = u32(&ProbeResume);
+            synthetic[4] = i;
+            return;
+        }
+    User::Exit(78);
+}
+void Synthetic() {
+    User::SetExceptionHandler(SyntheticHandler, 0xffffffff);
+    Reenter(synthetic);
+    Log("entry of the kernel: r4=%x r5=%x cpsr=%08x type %d slot %u", synthetic[0], synthetic[1], synthetic[2],
+        int(synthetic[3]) - 1, synthetic[4]);
 }
 void Dump() {
     for (u32 i = 0; i < 96 && faults; i += 8)
@@ -277,13 +284,28 @@ void Guarded(const char *name, void (*test)()) {
     Log("end %s: type %d reason %d %s", name, thread.ExitType(), thread.ExitReason(), category);
     thread.Close();
 }
+// The chunk that would hold the memory of the DS at its own addresses.
+void Reserve() {
+    for (const u32 mb : {64u, 128u, 160u, 256u, 384u, 512u}) {
+        RChunk chunk;
+        const TInt error = chunk.CreateDisconnectedLocal(0, 0, TInt(mb << 20));
+        TInt at = 0, high = 0;
+        if (!error) {
+            at = chunk.Commit(0x02000000, 0x400000);
+            high = chunk.Commit(TInt((mb << 20) - 0x10000), 0x8000);
+            if (!at)
+                memset(chunk.Base() + 0x02000000, 1, 0x400000);
+        }
+        Log("reserve %u MB: error %d, base %08x, commit %d %d", mb, error, error ? 0 : u32(chunk.Base()), at, high);
+        chunk.Close();
+    }
+}
 int Main() {
     if (fs.Connect() || fs.ShareAuto())
         return KErrAccessDenied;
     belle::paths::Open(fs);
-    if (report.Replace(fs, belle::paths::Data(_L("cpuprobe.txt")), EFileWrite))
+    if (report.Replace(fs, belle::paths::Data(_L("cpuprobe2.txt")), EFileWrite))
         return KErrAccessDenied;
-    User::InfoPrint(_L("CPU probe: about 30 seconds"));
     if (codeChunk.CreateLocalCode(CodeBytes, CodeBytes) || dataChunk.CreateDisconnectedLocal(0, DataBytes, DataBytes * 2)) {
         Log("no memory");
         return KErrNoMemory;
@@ -291,29 +313,27 @@ int Main() {
     code = reinterpret_cast<u32 *>(codeChunk.Base());
     data = reinterpret_cast<u32 *>(dataChunk.Base());
     memset(data, 0, DataBytes);
+    const bool window = gl::Open();
     Guarded("clock", Clock);
+    Guarded("sustained", Sustained);
     Guarded("loads", Loads);
-    Guarded("streams", Streams);
-    data[0] = 0x44332211;
-    data[1] = 0x88776655;
-    faults = 0;
-    Guarded("unaligned load", [] { Fault(u32(data) + 1, "unaligned"); });
-    Dump();
+    Guarded("reserve", Reserve);
+    if (window)
+        gl::Run();
+    Guarded("synthetic fault", Synthetic);
+    // Last, because they may end more than their thread.
     faults = 0;
     Guarded("load without memory", [] { Fault(u32(data) + DataBytes, "missing"); });
     Dump();
-    Guarded("blocks", [] { Prefetch(0); });
-#ifndef PROBE_EMULATOR // which has no CP15 cache operations
-    Guarded("prefetch one line", [] { Prefetch(1); });
-    Guarded("prefetch three lines", [] { Prefetch(2); });
-    Guarded("prefetch a range", [] { Prefetch(3); });
-#endif
-    Guarded("prefetch data", [] { Prefetch(4); });
-    Guarded("fetches", Fetches);
+    faults = 0;
+    Guarded("load of an odd address without memory", [] { Fault(u32(data) + DataBytes + 1, "odd"); });
+    Dump();
+    faults = 0;
+    Guarded("load of a low address", [] { Fault(0x04000130, "low"); });
     Log("finished");
     report.Close();
-    User::InfoPrint(_L("CPU probe finished"));
-    User::After(3000000);
+    if (window)
+        gl::Finish();
     return 0;
 }
 } // namespace
