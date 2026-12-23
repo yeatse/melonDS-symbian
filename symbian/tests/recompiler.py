@@ -2,13 +2,14 @@
 """Fuzz the block translator. The guest code is ARM as well, so Unicorn runs
 the original instructions as the reference and the translation as the test.
 Requires a C++20 compiler and the unicorn package."""
+import ctypes
 import argparse
 import random
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
-from unicorn import Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE
+from unicorn import UC_PROT_READ, UC_PROT_WRITE, Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE, UC_ERR_READ_UNMAPPED
 from unicorn.arm_const import *
 
 root = Path(__file__).resolve().parents[2]
@@ -20,6 +21,8 @@ using namespace belle::rec;
 static std::vector<u32> code; static u32 base;
 struct Env {
     bool v5;
+    bool Windowed(u32) { return true; }
+    bool Far() const { return v5; }
     bool Fetch(u32 a, bool t, u32 &op) {
         if (a < base || a + 4 > base + code.size() * 4) return false;
         op = t ? (code[(a - base) / 4] >> ((a & 2) * 8)) & 0xffff : code[(a - base) / 4];
@@ -60,8 +63,9 @@ int main() {
             const u32 from = e.used = s.end + Block::MaxWords + i * SlowWords;
             EmitSlow(e, s, t.sites[i]);
             if (e.used > from + SlowWords) return 2;
-            const u32 item[2] = {t.sites[i].at, SlowWords};
-            fwrite(item, 4, 2, stdout);
+            const Site &x = t.sites[i];
+            const u32 item[7] = {x.at, SlowWords, x.words, x.fast, x.multi, x.addr, x.far};
+            fwrite(item, 4, 7, stdout);
             fwrite(slow + from, 4, SlowWords, stdout);
         }
         fflush(stdout);
@@ -71,8 +75,10 @@ int main() {
 
 CODE, DATA, DATA2, OTHER = 0x02000000, 0x02100000, 0x02200000, 0x04000000
 HOST, STACK, CTX, REGS, TABLE, HASH, CALLS = (0x30000000, 0x31000000, 0x32000000, 0x32001000,
-                                               0x34000000, 0x33000000, 0x35000000)
-BIAS = 0x10000000  # guest data is visible to translated code at +BIAS
+                                               0x40000000, 0x33000000, 0x35000000)
+BIAS = TABLE  # guest data is visible to translated code at +BIAS
+FAR = 0x09000000  # FarBytes in window.h
+AWAY = 0x10000000  # pages without memory there are at +AWAY, for the device
 REGIDS = [UC_ARM_REG_R0 + i for i in range(13)] + [UC_ARM_REG_SP, UC_ARM_REG_LR]
 
 
@@ -99,8 +105,8 @@ class Tool:
         native = self.p.stdout.read(n * 4) if ok else None
         self.slow = []
         for _ in range(sites):
-            at, room = struct.unpack('<2I', self.p.stdout.read(8))
-            self.slow.append((at, self.p.stdout.read(room * 4)))
+            at, room, *more = struct.unpack('<7I', self.p.stdout.read(28))
+            self.slow.append((at, self.p.stdout.read(room * 4), *more))
         return native, count, size
 
 
@@ -111,17 +117,23 @@ class Machine:
         u = self.u = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         u.ctl_set_cpu_model(UC_CPU_ARM_1176)
         for addr, size in ((HOST, 1 << 20), (STACK, 1 << 16), (CTX, 1 << 14), (HASH, 1 << 18),
-                           (CALLS, 4096), (DATA + BIAS, 1 << 16), (DATA2 + BIAS, 1 << 16),
-                           (TABLE - (4 << 20), 8 << 20)):
+                           (CALLS, 4096), (DATA + AWAY, 1 << 16), (DATA2 + AWAY, 1 << 16),
+                           (TABLE - (8 << 20), 8 << 20)):
             u.mem_map(addr, size)
         u.mem_write(HOST, tool.words)
+        self.pages = []
         # Three mapped pages per region, the fourth one takes the slow path.
         for region in (DATA, DATA2):
             for page in range(16):
                 if page % 4 != 3:
                     index = (region >> 12) + page
-                    u.mem_write(TABLE + index * 4, struct.pack('<I', BIAS))
-                    u.mem_write(TABLE - index * 4, struct.pack('<I', BIAS))
+                    # Stack loads of the ARM9 find the same memory further on.
+                    self.pages.append(ctypes.create_string_buffer(4096 * 2))
+                    memory = ctypes.addressof(self.pages[-1]) + 4095 & ~4095
+                    for at in (0, FAR):
+                        u.mem_map_ptr(BIAS + at + (index << 12), 4096, UC_PROT_READ | UC_PROT_WRITE, memory)
+                    for entry in (TABLE, TABLE - (4 << 20)):
+                        u.mem_write(entry - 4 - index * 4, struct.pack('<I', BIAS))
         u.mem_write(CTX, struct.pack('<18I', REGS, REGS + 60, TABLE, HASH, CALLS, CALLS + 4, CALLS + 8,
                                      HOST + tool.stubs['abort'] * 4, 0, 0, 0,
                                      CALLS + 12, CTX + 72, 0, 0, 0, 0, CALLS + 16))
@@ -129,6 +141,39 @@ class Machine:
         u.hook_add(UC_HOOK_CODE, self.call, begin=CALLS, end=CALLS + 19)
         self.slow = 0
         self.costs = []
+
+    @staticmethod
+    def host(addr):
+        return addr + (AWAY if addr >> 12 & 3 == 3 else BIAS)
+
+    def everything(self):
+        return b''.join(bytes(self.u.mem_read(self.host(region + at), 4096))
+                        for region in (DATA, DATA2) for at in range(0, 1 << 16, 4096))
+
+    def repair(self):
+        """What Faulted in recompiler.cpp does"""
+        u, reg = self.u, lambda n: UC_ARM_REG_SP if n == 13 else UC_ARM_REG_R0 + n
+        at = (u.reg_read(UC_ARM_REG_PC) - HOST) // 4
+        for index, (start, code, words, fast, multi, addr, far) in enumerate(self.tool.slow):
+            if fast and start <= at <= start + words:
+                break
+        else:
+            raise AssertionError('fault at an unknown place')
+        if multi and at > start:
+            base = u.reg_read(UC_ARM_REG_R0) - u.reg_read(UC_ARM_REG_R2) - (FAR if far else 0)
+            for n in range(start + 1, at):
+                op = self.r32(HOST + n * 4)
+                if op & 0x0fff0000 == 0x08b00000: base -= 4 * bin(op & 0xffff).count('1')
+                elif op & 0x0fff0fff == 0x04900004: base -= 4
+            u.reg_write(UC_ARM_REG_R0, base & 0xffffffff)
+        self.place(index)
+        return HOST + start * 4
+
+    def place(self, index):
+        at, to = self.tool.slow[index][0], self.tool.stubs['end'] + 1400 + index * 64
+        self.u.mem_write(HOST + to * 4, self.tool.slow[index][1])
+        self.w32(HOST + at * 4, 0xea000000 | (to - at - 2) & 0xffffff)
+        self.u.ctl_remove_cache(HOST, HOST + (1 << 20))
 
     def r32(self, a): return struct.unpack('<I', self.u.mem_read(a, 4))[0]
     def w32(self, a, v): self.u.mem_write(a, struct.pack('<I', v & 0xffffffff))
@@ -139,15 +184,12 @@ class Machine:
             # Every page that exists is in the tables, so this needs new code.
             at = (desc - HOST) // 4 - 1
             index = [s[0] for s in self.tool.slow].index(at)
-            to = self.tool.stubs['end'] + 1400 + index * 64
-            u.mem_write(HOST + to * 4, self.tool.slow[index][1])
-            self.w32(HOST + at * 4, 0xea000000 | (to - at - 2) & 0xffffff)
-            u.ctl_remove_cache(HOST, HOST + (1 << 20))
+            self.place(index)
             self.clobber(0xdeadbeef)
             return
         self.slow += 1
         info = self.r32(desc + 4)
-        host = addr + BIAS
+        host = self.host(addr)
         kind = (pc - CALLS) // 4
         if kind == 2:
             regs, load = info & 0xffff, info >> 16 & 1
@@ -155,13 +197,14 @@ class Machine:
             result = 0
             for g in range(16):
                 if regs >> g & 1:
+                    host = self.host(addr)
                     if load:
                         v = self.r32(host & ~3)
                         if g == 15: result = v
                         else: self.w32(frame + g * 4, v)
                     else:
                         self.w32(host & ~3, self.r32(frame + g * 4))
-                    host += 4
+                    addr += 4
         else:
             rd, k = info >> 12 & 15, info >> 16 & 15
             self.costs.append(info & 4095)
@@ -180,13 +223,13 @@ class Machine:
                     result = u.mem_read(host, 1)[0]
                     u.mem_write(host, bytes([self.r32(frame + (info >> 20) * 4) & 255]))
                 else:
-                    result = self.r32(host); self.w32(frame + rd * 4 + 4, self.r32(host + 4))
+                    result = self.r32(host); self.w32(frame + rd * 4 + 4, self.r32(self.host(addr + 4)))
             else:
                 v = self.r32(frame + rd * 4)
                 if k == 0: self.w32(host & ~3, v)
                 elif k == 1: u.mem_write(host, bytes([v & 255]))
                 elif k == 2: u.mem_write(host & ~1, struct.pack('<H', v & 65535))
-                else: self.w32(host, v); self.w32(host + 4, self.r32(frame + rd * 4 + 4))
+                else: self.w32(host, v); self.w32(self.host(addr + 4), self.r32(frame + rd * 4 + 4))
         self.clobber(result)
 
     def clobber(self, result):
@@ -204,7 +247,8 @@ class Machine:
         u.mem_write(at, native)
         u.mem_write(REGS, struct.pack('<16I', *regs, cpsr))
         for region, d in zip((DATA, DATA2), data):
-            u.mem_write(region + BIAS, d)
+            for i in range(0, 1 << 16, 4096):
+                u.mem_write(self.host(region + i), d[i:i + 4096])
         self.slow = 0
         self.costs = []
         u.reg_write(UC_ARM_REG_SP, STACK + 0x8000)
@@ -215,14 +259,21 @@ class Machine:
         u.reg_write(UC_ARM_REG_R0, CTX)
         u.reg_write(UC_ARM_REG_R1, at)
         u.reg_write(UC_ARM_REG_R2, 1 << 20)
-        u.emu_start(HOST + self.tool.stubs['enter'] * 4, CALLS + 0x800, count=100000)
+        start = HOST + self.tool.stubs['enter'] * 4
+        while start:
+            try:
+                u.emu_start(start, CALLS + 0x800, count=100000)
+                start = 0
+            except UcError as error:
+                if error.errno != UC_ERR_READ_UNMAPPED: raise
+                start = self.repair()
         assert u.reg_read(UC_ARM_REG_PC) == CALLS + 0x800, 'did not return'
         assert u.reg_read(UC_ARM_REG_SP) == STACK + 0x8000, 'stack'
         assert [u.reg_read(UC_ARM_REG_R4 + i) for i in range(8)] == saved, 'callee-saved registers'
         out = struct.unpack('<16I', u.mem_read(REGS, 64))
         cycles, pc, aux = struct.unpack('<iII', u.mem_read(CTX + 32, 12))
         return (list(out[:15]), out[15], pc, aux, (1 << 20) - cycles,
-                bytes(u.mem_read(DATA + BIAS, 1 << 16)) + bytes(u.mem_read(DATA2 + BIAS, 1 << 16)))
+                self.everything())
 
 
 class Reference:

@@ -65,23 +65,18 @@ Measured before the last round of CPU work. Rows marked "GPU" are limited by dra
 
 ### Estimates for the current version
 
-Not yet confirmed on a phone. Values are millions of cycles per DS frame from a
-cache simulation of the whole program, with 110 cycles per miss, 20 per write
-and 60 per table walk, fitted to a log of the phone. Layout alone moves them by
-±1M between builds.
+Not yet confirmed on a phone. CPU time in ms per DS frame from a cache
+simulation of the whole program with the costs above, without the GL driver.
+The lower value gives the program all 256 KB of the second level, the higher
+one 64 KB. Layout alone moves them by a few percent between builds.
 
-| Scene | M cycles | | Scene | M cycles |
+| Scene | ms | | Scene | ms |
 | --- | --- | --- | --- | --- |
-| Battles | 5.3–8.0 | | Phantom Hourglass | 12.0 |
-| Gift box | 7.4 | | Super Mario 64 DS | 13.6 |
-| Town | 10.3 | | New Super Mario Bros. | 17.7 |
-| Flight over the town | 14.6 | | Mario Kart DS | 19.0 |
-| Opening movie | 16.4 | | Mario Kart DS, race | 21.8 |
-| Platinum | 6.9 | | Spirit Tracks | 9.6 |
-
-For the race this predicts about 45 frames per second. Its cost is spread over
-3800 translated blocks without a hot spot. What remains is to leave out
-pictures when the phone is late, which the port does not do.
+| Battle | 4.8–6.8 | | Phantom Hourglass | 5.7–8.2 |
+| Town | 5.1–7.6 | | Super Mario 64 DS | 6.2–9.7 |
+| Platinum | 3.2–5.0 | | New Super Mario Bros. | 8.2–11.7 |
+| Spirit Tracks | 4.8–6.9 | | Mario Kart DS | 8.5–13.1 |
+| | | | Mario Kart DS, race | 9.3–14.3 |
 
 ## Lessons
 

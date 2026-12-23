@@ -6,6 +6,7 @@
 #include "jit_pages.h"
 #include "quiet.h"
 #include "recompiler.h"
+#include "window.h"
 #include <cstring>
 #include <e32debug.h>
 #include <e32std.h>
@@ -28,7 +29,6 @@ constexpr u32 ArenaWords = 1u << 20;
 constexpr u32 SpareWords = 1u << 15;
 constexpr u32 MaxRecords = 24576, Buckets = 8192;
 constexpr u32 PageCount = sizeof(jit::CodePages) / sizeof(jit::CodePage);
-constexpr u32 TableBytes = 4u << 20;
 
 struct Record {
     u32 key;          // pc | T
@@ -46,7 +46,10 @@ struct HashEntry {
 struct Core {
     Context context;
     ARM *cpu;
-    u32 *table;       // middle of the page tables
+    u8 *window;       // host address of guest address 0
+    bool windowed;    // the window shows what the CPU sees
+    u32 &Read(u32 page) { return reinterpret_cast<u32 *>(window)[window::ReadEntry(page)]; }
+    u32 &Write(u32 page) { return reinterpret_cast<u32 *>(window)[window::WriteEntry(page)]; }
     HashEntry *hash;
     u32 generation;
     const u8 *map;    // ARM9 permissions the tables were filled from
@@ -167,13 +170,22 @@ const u8 *CodeBacking(ARMv4 &cpu, u32 page) {
     return Backing(cpu, page, false);
 }
 
+// Whether everything a window shows is what the CPU finds there.
+bool Windowed(ARMv5 &cpu) {
+    if (cpu.ITCMSize > window::RAMStart)
+        return false;
+    const u32 base = cpu.DTCMBase, size = ~cpu.DTCMMask + 1; // 0 if it is off
+    return !size || window::Hole() || base >= window::RAMStart + window::RAMBytes || base + size <= window::RAMStart;
+}
+bool Windowed(ARMv4 &cpu) { return cpu.NDS.SWRAM_ARM7.Mask == SharedWRAMSize - 1; }
+
 inline jit::CodePage *Page(u32 index) { return reinterpret_cast<jit::CodePage *>(&jit::pages) + index; }
 
 void Forget(Core &core) {
     for (u32 i = 0; i < core.count; ++i) {
         const u32 page = core.filled[i];
-        core.table[page] = 0;
-        core.table[-s32(page)] = 0;
+        core.Read(page) = 0;
+        core.Write(page) = 0;
     }
     core.count = 0;
 }
@@ -181,7 +193,7 @@ void Forget(Core &core) {
 template <class CPU> void Fill(CPU &cpu, u32 addr) {
     Core &core = cores[Index<CPU>];
     const u32 page = addr >> 12;
-    u32 &read = core.table[page], &write = core.table[-s32(page)];
+    u32 &read = core.Read(page), &write = core.Write(page);
     if (read | write)
         return;
     u8 *r = Backing(cpu, page, false), *w = Backing(cpu, page, true);
@@ -193,9 +205,6 @@ template <class CPU> void Fill(CPU &cpu, u32 addr) {
         if (p->code)
             w = nullptr;
     }
-    // The tables share their middle word.
-    if (!page && (!r || !w))
-        return;
     if (core.count == 4096)
         Forget(core);
     if (r)
@@ -225,6 +234,7 @@ void Reset() {
 void Remap(u32 cpu) {
     Core &core = cores[cpu];
     core.generation = jit::generation[cpu];
+    core.windowed = cpu ? Windowed(static_cast<ARMv4 &>(*core.cpu)) : Windowed(static_cast<ARMv5 &>(*core.cpu));
     Forget(core);
     memset(core.hash, 0xff, sizeof(HashEntry) << HashBits);
     for (u32 i = 0; i < Buckets; ++i) {
@@ -262,6 +272,11 @@ template <class CPU> struct Env {
         }
         return memory ? memory + (addr & 4095) : nullptr;
     }
+    // Whether loads of the block may go to the window. The BIOS of the ARM9
+    // lies outside of it, and only its own code reads there.
+    bool Windowed(u32 pc) const { return cores[Index<CPU>].windowed && pc < 0xffff0000; }
+    // Whether the DTCM, and with it the stack, is shown further on.
+    bool Far() const { return Index<CPU> == 0 && window::Hole(); }
     bool Fetch(u32 addr, bool thumb, u32 &op) {
         const u8 *p = Look(addr);
         if (!p)
@@ -464,7 +479,7 @@ template <class CPU> Record *Compile(CPU &cpu, u32 key) {
         for (Core &core : cores)
             for (u32 i = 0; i < core.count; ++i)
                 if (core.owner[i] == r.page) {
-                    core.table[-s32(core.filled[i])] = 0;
+                    core.Write(core.filled[i]) = 0;
                 }
     page->code |= r.granules;
     cursor += block.words;
@@ -689,11 +704,14 @@ template <class CPU> struct Slow {
         return false;
     }
     // Make the code for a site and turn the call into a branch to it.
-    static u32 Replace(const Site &s, u32 met = 0) {
+    static u32 Replace(Site &s, u32 met = 0) {
         const u32 to = cursor;
+        if (to + SlowWords + siteCount * (sizeof(Site) / 4) > ArenaWords)
+            User::Panic(_L("melonDS access"), s.at);
         Assembler a(arena, ArenaWords);
         a.used = to;
         EmitSlow(a, stubs, s, met);
+        s.fast = false;
         cursor = a.used;
         Publish(to, cursor - to);
         a.used = s.at;
@@ -709,11 +727,11 @@ template <class CPU> struct Slow {
         CPU &cpu = Get(f);
         const u32 at = from - arena - 1;
         const Record &owner = Owner(at);
-        const Site *s = nullptr;
+        Site *s = nullptr;
         for (u32 i = owner.sites; i < owner.siteEnd && !s; ++i)
             if (siteLimit[-1 - s32(i)].at == at)
                 s = &siteLimit[-1 - s32(i)];
-        if (!s || cursor + SlowWords + siteCount * (sizeof(Site) / 4) > ArenaWords)
+        if (!s)
             User::Panic(_L("melonDS access"), at);
         if (s->exit) {
             // The branch goes there directly from now on.
@@ -726,11 +744,10 @@ template <class CPU> struct Slow {
         }
         if (s->multi) {
             // The next try counts the words.
-            const u32 *const v = stubs.any[!s->load] + s->flags, target = arena[at] & 0xffffff;
-            if (target == Assembler::Offset(at, *v)) {
+            if ((arena[at] & 0xffffff) == Assembler::Offset(at, stubs.any[s->flags])) {
                 Assembler a(arena, ArenaWords);
                 a.used = at;
-                a.BL(stubs.multi[!s->load][__builtin_popcount(s->list)][s->flags]);
+                a.BL(stubs.multi[__builtin_popcount(s->list)][s->flags]);
                 Publish(at, 1);
                 return;
             }
@@ -739,10 +756,11 @@ template <class CPU> struct Slow {
         const u32 bytes = s->multi ? 4 * __builtin_popcount(s->list) : 1;
         const u32 align = s->multi || kind == Access::Word ? 3 : kind == Access::Double ? 7
                           : kind == Access::Half || kind == Access::SHalf ? 1 : 0;
-        const s32 page = addr >> 12;
-        if (!(addr & align) && (addr + bytes - 1) >> 12 == u32(page)) {
-            u32 *const table = cores[index].table;
-            const u32 &bias = table[s->load ? page : -page];
+        const u32 page = addr >> 12;
+        if (s->load)
+            Fill(cpu, addr);
+        else if (!(addr & align) && (addr + bytes - 1) >> 12 == page) {
+            const u32 &bias = cores[index].Write(page);
             if (bias > 1)
                 return;
             Fill(cpu, addr);
@@ -750,6 +768,37 @@ template <class CPU> struct Slow {
                 return;
         }
         Replace(*s, index ? 0 : addr);
+    }
+    // The same for a load without a guard that has faulted at "at". The
+    // registers are those of the block and change to those at its first word.
+    static bool Repair(u32 *r, u32 at) {
+        const Record &owner = Owner(at);
+        for (u32 i = owner.sites; i < owner.siteEnd; ++i) {
+            Site &s = siteLimit[-1 - s32(i)];
+            if (!s.fast || at < s.at || at > s.at + s.words)
+                continue;
+            if (s.multi && at > s.at) {
+                // Behind "add r0,r2,r0" and the transfers before this one
+                r[0] -= r[2] + (s.far ? window::FarBytes : 0);
+                for (u32 n = s.at + 1; n < at; ++n) {
+                    const u32 op = arena[n];
+                    if ((op & 0x0fff0000) == 0x08b00000)
+                        r[0] -= 4 * __builtin_popcount(op & 0xffff);
+                    else if ((op & 0x0fff0fff) == 0x04900004)
+                        r[0] -= 4;
+                }
+            }
+            Replace(s, index ? 0 : r[s.addr]);
+            r[15] = u32(arena + s.at);
+            // From now on this place also takes addresses that are not
+            // aligned, so others can no longer rely on it.
+            if (s.unsure)
+                for (i = owner.sites; i < owner.siteEnd; ++i)
+                    if (Site &t = siteLimit[-1 - s32(i)]; t.fast && t.assumed)
+                        Replace(t);
+            return true;
+        }
+        return false;
     }
     static u32 Load(u32 addr, const u32 *desc, Frame *f) {
         CPU &cpu = Get(f);
@@ -860,7 +909,7 @@ template <class CPU> struct Slow {
         // Stores next to translated code
         if (!io && !(addr & (kind == Access::Double ? 7 : kind == Access::Word ? 3 : kind == Access::Half ? 1 : 0))) {
             const u32 page = addr >> 12;
-            const u32 bias = cores[index].table[page];
+            const u32 bias = cores[index].Read(page);
             if (bias && page < 0xffff0 && Writable(cpu, page)) {
                 u8 *host = reinterpret_cast<u8 *>(bias + addr);
                 if (auto *p = jit::pages.Locate(cpu.NDS, host))
@@ -982,21 +1031,21 @@ template <class CPU> struct Slow {
         const u32 rn = op >> 16 & 15, after = f->r[rn] + (up ? 4 * n : -4 * n);
         const u32 addr = f->r[op >> 16 & 15] + (up ? (pre ? 4 : 0) : (pre ? -4 * n : 4 - 4 * n));
         const u32 last = addr + 4 * n - 4;
-        u32 *const table = cores[index].table;
-        u32 bias = table[addr >> 12];
+        Core &core = cores[index];
+        u32 bias = core.Read(addr >> 12);
         if (!bias) {
             Fill(cpu, addr);
-            bias = table[addr >> 12];
+            bias = core.Read(addr >> 12);
         }
         if (last >> 12 != addr >> 12) {
             Fill(cpu, last);
-            if (table[last >> 12] != bias)
+            if (core.Read(last >> 12) != bias)
                 return false;
         }
         if ((addr & 3) || !bias)
             return false;
         u32 *host = reinterpret_cast<u32 *>(bias + addr);
-        if (!load && !(table[-s32(addr >> 12)] && table[-s32(last >> 12)])) {
+        if (!load && !(core.Write(addr >> 12) && core.Write(last >> 12))) {
             // next to translated code, or read only
             if (addr >> 12 == 0xffff0 || last >> 12 != addr >> 12 || !Writable(cpu, addr >> 12))
                 return false;
@@ -1038,11 +1087,10 @@ template <class CPU> struct Slow {
     // page in "room". Null if every access has to be looked at.
     static u8 *Plain(CPU &cpu, u32 addr, bool write, u32 &room) {
         room = 4096 - (addr & 4095);
-        u32 *const table = cores[index].table;
-        const s32 page = addr >> 12;
-        if (!table[write ? -page : page])
+        const u32 page = addr >> 12;
+        const u32 &bias = write ? cores[index].Write(page) : cores[index].Read(page);
+        if (!bias)
             Fill(cpu, addr);
-        const u32 bias = table[write ? -page : page];
         return bias && !(addr & 3) ? reinterpret_cast<u8 *>(bias + addr) : nullptr;
     }
     static bool Word(CPU &cpu, u32 addr, u32 &value) {
@@ -1605,10 +1653,37 @@ void Overwrite(unsigned index, u32 granules) {
     page->code = rest;
 }
 
+// A load in translated code met no memory in the window. Its place gets slower
+// code, and the thread goes on there with the registers it had.
+void Faulted(TExcType type) {
+    u32 *stack;
+    asm volatile("mov %0, sp" : "=r"(stack) : : "memory");
+    // User::HandleException does not pass on the frame of the kernel: type,
+    // code, address, status, CPSR and r0-r15. The stack was right behind it.
+    for (u32 i = 0; i < 128; ++i) {
+        u32 *const r = stack + i + 5, at = (r[15] - u32(arena)) / 4;
+        if (stack[i] != u32(type) || r[13] != u32(r + 16))
+            continue;
+        if (at < cursor)
+            for (u32 cpu = 0; cpu < 2; ++cpu)
+                if (r[2] == u32(cores[cpu].window) &&
+                    (cpu ? Slow<ARMv4>::Repair(r, at) : Slow<ARMv5>::Repair(r, at)))
+                    return;
+        // The ARM7 or DMA uses memory that the ARM9 sees as DTCM.
+        if (window::FillHole(stack[i + 2])) {
+            ++jit::generation[0];
+            return;
+        }
+        RDebug::Printf("melonDS fault: address %08x pc %08x lr %08x, arena %08x", stack[i + 2], r[15], r[14], u32(arena));
+        break;
+    }
+    User::Panic(_L("KERN-EXEC"), 3);
+}
+
 bool Start() {
     constexpr u32 arenaBytes = ArenaWords * 4;
     constexpr u32 hashBytes = sizeof(HashEntry) << HashBits;
-    constexpr u32 bytes = 4 * TableBytes + 2 * hashBytes + MaxRecords * sizeof(Record) + Buckets * 4 + 4096;
+    constexpr u32 bytes = 2 * hashBytes + MaxRecords * sizeof(Record) + Buckets * 4 + 4096;
     if (arenaChunk.CreateLocalCode(arenaBytes, arenaBytes) != KErrNone)
         return false;
     if (tableChunk.CreateLocal(bytes, bytes) != KErrNone) {
@@ -1618,11 +1693,12 @@ bool Start() {
     arena = reinterpret_cast<u32 *>(arenaChunk.Base());
     u8 *p = tableChunk.Base();
     memset(p, 0, bytes);
+    // The tables are still full after a game that was reset.
     for (u32 i = 0; i < 2; ++i) {
-        cores[i].table = reinterpret_cast<u32 *>(p + TableBytes);
-        p += 2 * TableBytes;
+        cores[i].window = window::Base(i);
+        cores[i].windowed = false;
+        memset(cores[i].window - 2 * window::TableBytes, 0, 2 * window::TableBytes);
     }
-    p += 4096; // the last read entry of the second CPU stays in the chunk
     for (Core &core : cores) {
         core.hash = reinterpret_cast<HashEntry *>(p);
         p += hashBytes;
@@ -1640,13 +1716,14 @@ bool Start() {
     Bind<ARMv5>(cores[0].context);
     Bind<ARMv4>(cores[1].context);
     for (Core &core : cores) {
-        core.context.table = reinterpret_cast<u32>(core.table);
+        core.context.table = reinterpret_cast<u32>(core.window);
         core.context.hash = reinterpret_cast<u32>(core.hash);
         core.context.abort = reinterpret_cast<u32>(arena + stubs.abort);
     }
     cores[0].context.gx = commands;
     Reset();
     memset(stats, 0, sizeof(stats));
+    User::SetExceptionHandler(Faulted, KExceptionFault);
     active = true;
 #ifdef MELONDS_BENCH_CHECKPOINT
     RDebug::Printf("melonDS code base=%08x size=%u edges=%08x bytes=0", u32(arena), arenaBytes, 0);
@@ -1678,6 +1755,7 @@ void Stop() {
     if (!active)
         return;
     active = false;
+    User::SetExceptionHandler(nullptr, 0);
     // The next game is copied to memory before Start. Its writes must not
     // look up blocks of this one.
     for (u32 i = 0; i < PageCount; ++i)

@@ -75,9 +75,15 @@ first. Restart the emulator after changing EKA2L1 itself. Set
 The emulator proves the logic, not the phone. It accepts every shader, divides
 exactly, does not model caches, and its frame rate says nothing about a phone.
 
+### Faults
+
+Translated loads depend on faults that reach the handler of the thread. This
+needs an SDK newer than 0.3.4 and an EKA2L1 that delivers memory aborts. A line
+`melonDS fault` in the log is one that nobody expected, and ends the program.
+
 ### Alignment
 
-EKA2L1 accepts unaligned transfers that end in KERN-EXEC 3 on an ARM11. Before
+By default EKA2L1 accepts unaligned transfers that end in KERN-EXEC 3 on an ARM11. Before
 a release, start the host with `EKA2L1_ARM_STRICT=1`, play a normal game and a
 replay, and expect no `ARMSTRICT` line in the log.
 

@@ -695,7 +695,17 @@ bool NDS::DoSavestate(Savestate* file)
         }
     }
 
+#ifdef __SYMBIAN32__
+    // Only the memory of a DS exists. The file has the size of a DSi.
+    file->VarArray(MainRAM, MainRAMMask + 1);
+    for (u32 left = MainRAMMaxSize - (MainRAMMask + 1); left; left -= 4096)
+    {
+        u8 nothing[4096] {};
+        file->VarArray(nothing, sizeof(nothing));
+    }
+#else
     file->VarArray(MainRAM, MainRAMMaxSize);
+#endif
     file->VarArray(SharedWRAM, SharedWRAMSize);
     file->VarArray(ARM7WRAM, ARM7WRAMSize);
 

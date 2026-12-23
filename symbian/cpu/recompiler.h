@@ -7,7 +7,8 @@
 //   host r4-r11  guest r0-r7
 //   host r3      guest r13
 //   host r12     cycles left in the slice, signed
-//   host r2      middle of the page tables (reads above, writes below)
+//   host r2      host address of guest address 0, above the page tables. See
+//                window.h
 //   host sp      Frame, which holds the other guest registers
 //   host NZCVQ   guest NZCVQ
 //   r0, r1, lr   scratch
@@ -266,16 +267,16 @@ struct Stubs {
     u32 out, link, slice;
     u32 late;  // makes the code for a Site
     u32 stale; // replaces the first word of a block whose guest code has changed
-    // Page lookups by [store][alignment][register of the address][flags live].
-    // They leave the distance to host memory in r1.
-    u32 guard[2][4][10][2];
-    // The same for [store][words][flags live]. r0 becomes the host address.
-    u32 multi[2][17][2];
-    // One for any number of words, by [store][flags live]. It is used first
+    // Page lookups for stores, by [alignment][register of the address][flags
+    // live]. They leave the distance to host memory in r1.
+    u32 guard[4][10][2];
+    // The same for [words][flags live]. r0 becomes the host address.
+    u32 multi[17][2];
+    // One for any number of words, by [flags live]. It is used first
     // since every other stub needs room in the cache. It gives up when the
     // address is close to the end of a page and the next one lies elsewhere
     // in host memory, and the exact one takes its place.
-    u32 any[2][2];
+    u32 any[2];
     // Like load and store for places that have met the math unit. The value
     // of a store is in r1.
     u32 math[2], mathStore[2]; // [half-word]
@@ -283,16 +284,22 @@ struct Stubs {
     static constexpr u32 Slot(unsigned reg) { return reg ? reg - 2 : 0; } // r0, r3-r11
 };
 
-// One access to memory in a block. It starts with a call of a guard, and the
-// transfer itself follows. When the page turns out to be unknown for good,
-// the call becomes a branch to code that EmitSlow makes for this place.
+// One access to memory in a block. A store starts with a call of a guard, and
+// the transfer itself follows. A load goes straight to the window of the CPU.
+// When the page turns out to be unknown for good, or the load faults, the first
+// word becomes a branch to code that EmitSlow makes for this place.
 struct Site {
-    u32 at;   // word offset of the call in the arena
+    u32 at;   // word offset of the first word in the arena
     u32 pc;
     u32 info; // see Access::Pack
     u32 list; // registers of a multiple transfer
     u8 addr, words; // host register, length of the transfer
     bool load, multi, flags;
+    // A load without a guard. "unsure": nothing is known about the alignment,
+    // so it takes a form that needs none (bytes, half-words) or that faults.
+    // "assumed": an earlier access of the block has shown it.
+    bool fast, unsure, assumed;
+    bool far; // a fast load from the stack while the DTCM hides main RAM
     // Instead of an access the way out behind a conditional branch. Many are
     // never taken, so they get their code when that happens. "pc" is the
     // target, "info" the cycles, "list" the live flags.
@@ -371,8 +378,10 @@ inline u32 EmitGuard(Assembler &a, unsigned addr, bool store, u32 align, u32 wor
         Assembler::Immediate((4 * words - 4) << 20, enc);
         a.Put(0xe3710000 | enc);    // cmn r1,#..
     }
-    a.Put(0xe1a01620 | addr);       // mov r1,addr,lsr #12
-    a.Put(store ? 0xe7121101 : 0xe7921101); // ldr r1,[r2,+-r1,lsl #2]
+    a.Put(0xe1e01620 | addr);       // mvn r1,addr,lsr #12
+    if (!store)
+        a.Put(0xe2411601);          // sub r1,r1,#1<<20, see window::ReadEntry
+    a.Put(0xe7921101);              // ldr r1,[r2,r1,lsl #2]
     // Carry set means that the last word lies in the next page.
     if (words > 1)
         *cross = a.B(0, 2);
@@ -382,7 +391,7 @@ inline u32 EmitGuard(Assembler &a, unsigned addr, bool store, u32 align, u32 wor
     a.Put(0x23100000 | addr << 16 | align); // tstcs addr,#align
     return a.B(0, 1);
 }
-// The transfer behind a guard
+// The transfer behind a guard, or one that needs none
 inline void EmitAccess(Assembler &a, const Site &s) {
     const auto commit = [&](unsigned g, unsigned host) {
         if (HostOf(g) < 0)
@@ -390,16 +399,29 @@ inline void EmitAccess(Assembler &a, const Site &s) {
     };
     if (!s.multi) {
         const unsigned rd = s.info >> 12 & 15, kind = s.info >> 16 & 15;
-        const u32 at = 0x01 | s.addr << 16;
-        if (kind == Access::Double)
-            a.Put(0xe0811000 | s.addr); // add r1,r1,addr
+        const u32 bias = s.fast ? 2 : 1;
+        u32 addr = s.addr;
+        if (s.fast && s.far) {
+            a.Put(0xe2801409 | addr << 16); // add r1,addr,#FarBytes
+            addr = 1;
+        }
+        u32 at = bias | addr << 16;
+        const bool check = s.fast && s.unsure && (kind == Access::Word || kind == Access::Double);
+        if (check || kind == Access::Double) {
+            a.Put(0xe0801000 | bias << 16 | addr); // add r1,bias,addr
+        } else if (s.fast && s.unsure && kind != Access::Byte && kind != Access::SByte) {
+            a.Put(0xe3c01001 | addr << 16); // bic r1,addr,#1: both CPUs ignore it
+            at = bias | 1 << 16;
+        }
         for (unsigned k = 0; k < (kind == Access::Double ? 2 : 1); ++k) {
             const int host = HostOf(rd + k);
             // r0 for loads: a loaded program counter is expected there
             const unsigned h = host >= 0 ? host : s.load && !k && kind != Access::Double ? 0 : 14;
             if (!s.load && host < 0)
                 a.Load(h, (rd + k) * 4);
-            if (kind == Access::Double) {
+            if (check && !k) {
+                a.Put(0xe8910000 | 1u << h); // ldmia r1,{h}: faults unless aligned
+            } else if (kind == Access::Double) {
                 a.Put((s.load ? 0xe5910000 : 0xe5810000) | h << 12 | k * 4);
             } else {
                 static constexpr u32 loads[] = {0xe7900000, 0xe7d00000, 0xe19000b0, 0xe19000d0, 0xe19000f0};
@@ -411,6 +433,10 @@ inline void EmitAccess(Assembler &a, const Site &s) {
         }
         return;
     }
+    if (s.fast)
+        a.Put(0xe0820000);          // add r0,r2,r0
+    if (s.fast && s.far)
+        a.Put(0xe2800409);          // add r0,r0,#FarBytes
     // Pinned registers keep their order, so one host transfer works.
     const u32 regs = s.list & 0xffff, fast = regs & 255;
     if (fast)
@@ -716,7 +742,8 @@ inline Stubs EmitStubs(Assembler &a) {
         a.Put(0xe0200004);          // eor r0,r0,r4
         a.Put(0xe1b00620);          // movs r0,r0,lsr #12: same page?
         a.B(s.special, 1);
-        a.Put(0xe1a00624);          // mov r0,r4,lsr #12
+        a.Put(0xe1e00624);          // mvn r0,r4,lsr #12
+        a.Put(0xe2400601);          // sub r0,r0,#1<<20
         a.Put(0xe7922100);          // ldr r2,[r2,r0,lsl #2]
         a.Put(0xe3520001);          // cmp r2,#1
         a.B(s.special, 9);
@@ -826,7 +853,7 @@ inline Stubs EmitStubs(Assembler &a) {
 
     // r0 = guest address, call of the guard in lr, guest flags in the frame.
     // The helper fills the tables or replaces the call, then it runs again.
-    const u32 again = a.used;       // flags in lr, address of the call in the frame
+    const u32 behind = a.used;      // flags in lr, address of the call in the frame
     a.Store(14, Flags);
     a.Load(14, Link);
     const u32 known = a.B(0);
@@ -853,81 +880,72 @@ inline Stubs EmitStubs(Assembler &a) {
     a.Put(0xe24ef004);              // sub pc,lr,#4
 
     // The common ones fill exactly one line of the cache each.
-    for (u32 flags = 0; flags < 2; ++flags)
-        for (u32 store = 0; store < 2; ++store) {
-            for (u32 align = 0; align < 4; ++align)
-                for (u32 slot = 0; slot < 10; ++slot) {
-                    while (a.used & 7)
-                        a.Put(0xe1a00000);
-                    const unsigned reg = slot ? slot + 2 : 0;
-                    s.guard[store][align][slot][flags] = a.used;
-                    if (flags) {
-                        a.Store(14, Link);
-                        a.SaveFlags(14);
-                    }
-                    const u32 site = EmitGuard(a, reg, store, (1u << align) - 1);
-                    if (flags) {
-                        a.RestoreFlags(14);
-                        a.Load(14, Link);
-                    }
-                    a.Put(0xe12fff1e);      // bx lr
-                    a.Fix(site);
-                    a.Move(0, reg);
-                    a.B(flags ? again : absent);
-                }
-            while (a.used & 7)
-                a.Put(0xe1a00000);
-            s.any[store][flags] = a.used;
-            {
-                const u32 entry = store ? 0xe7100100 : 0xe7900100; // ldr ..,[..,+-..,lsl #2]
-                if (flags) {
-                    a.Store(14, Link);
-                    a.SaveFlags(14);
-                }
-                a.Put(0xe1a01a00);          // mov r1,r0,lsl #20
-                a.Put(0xe3710301);          // cmn r1,#64<<20
-                a.Put(0xe1a01620);          // mov r1,r0,lsr #12
-                a.Put(entry | 2 << 16 | 1 << 12 | 1);
-                const u32 near = a.B(0, 2); // bcs
-                const u32 same = a.used;
-                a.Put(0xe3510001);          // cmp r1,#1
-                a.Put(0x23100003);          // tstcs r0,#3
-                a.B(flags ? again : absent, 1);
-                if (flags) {
-                    a.RestoreFlags(14);
-                    a.Load(14, Link);
-                }
-                a.Put(0xe0810000);          // add r0,r1,r0
-                a.Put(0xe12fff1e);
-                a.Fix(near);
-                a.Store(14, Aux);
-                a.Put(0xe1a0e620);          // mov lr,r0,lsr #12
-                a.Put(0xe28ee001);          // add lr,lr,#1
-                a.Put(entry | 2 << 16 | 14 << 12 | 14);
-                a.Put(0xe15e0001);          // cmp lr,r1
-                a.Load(14, Aux);
-                a.B(same, 0);
-                a.B(flags ? again : absent);
+    for (u32 flags = 0; flags < 2; ++flags) {
+        const u32 miss = flags ? behind : absent;
+        const auto save = [&] {
+            if (flags) {
+                a.Store(14, Link);
+                a.SaveFlags(14);
             }
-            for (u32 n = 1; n < 17; ++n) {
-                s.multi[store][n][flags] = a.used;
-                if (flags) {
-                    a.Store(14, Link);
-                    a.SaveFlags(14);
-                }
-                u32 cross;
-                const u32 site = EmitGuard(a, 0, store, 3, n, &cross), to = flags ? again : absent;
-                if (cross != ~0u)
-                    a.Fix(cross, to);
-                a.Fix(site, to);
-                if (flags) {
-                    a.RestoreFlags(14);
-                    a.Load(14, Link);
-                }
-                a.Put(0xe0810000);          // add r0,r1,r0
-                a.Put(0xe12fff1e);
+        };
+        const auto restore = [&] {
+            if (flags) {
+                a.RestoreFlags(14);
+                a.Load(14, Link);
             }
+        };
+        for (u32 align = 0; align < 4; ++align)
+            for (u32 slot = 0; slot < 10; ++slot) {
+                while (a.used & 7)
+                    a.Put(0xe1a00000);
+                const unsigned reg = slot ? slot + 2 : 0;
+                s.guard[align][slot][flags] = a.used;
+                save();
+                const u32 site = EmitGuard(a, reg, true, (1u << align) - 1);
+                restore();
+                a.Put(0xe12fff1e);      // bx lr
+                a.Fix(site);
+                a.Move(0, reg);
+                a.B(miss);
+            }
+        while (a.used & 7)
+            a.Put(0xe1a00000);
+        s.any[flags] = a.used;
+        save();
+        a.Put(0xe1a01a00);              // mov r1,r0,lsl #20
+        a.Put(0xe3710301);              // cmn r1,#64<<20
+        a.Put(0xe1e01620);              // mvn r1,r0,lsr #12
+        a.Put(0xe7921101);              // ldr r1,[r2,r1,lsl #2]
+        const u32 near = a.B(0, 2);     // bcs
+        const u32 same = a.used;
+        a.Put(0xe3510001);              // cmp r1,#1
+        a.Put(0x23100003);              // tstcs r0,#3
+        a.B(miss, 1);
+        restore();
+        a.Put(0xe0810000);              // add r0,r1,r0
+        a.Put(0xe12fff1e);
+        a.Fix(near);
+        a.Store(14, Aux);
+        a.Put(0xe1e0e620);              // mvn lr,r0,lsr #12
+        a.Put(0xe24ee001);              // sub lr,lr,#1
+        a.Put(0xe792e10e);              // ldr lr,[r2,lr,lsl #2]
+        a.Put(0xe15e0001);              // cmp lr,r1
+        a.Load(14, Aux);
+        a.B(same, 0);
+        a.B(miss);
+        for (u32 n = 1; n < 17; ++n) {
+            s.multi[n][flags] = a.used;
+            save();
+            u32 cross;
+            const u32 site = EmitGuard(a, 0, true, 3, n, &cross);
+            if (cross != ~0u)
+                a.Fix(cross, miss);
+            a.Fix(site, miss);
+            restore();
+            a.Put(0xe0810000);          // add r0,r1,r0
+            a.Put(0xe12fff1e);
         }
+    }
     s.end = a.used;
     return s;
 }
@@ -957,7 +975,9 @@ inline u32 LoadStub(const Stubs &stubs, u32 addr, u32 kind) {
 }
 
 // "met" is the address of the ARM9 that asks for the code, or 0.
-inline void EmitSlow(Assembler &a, const Stubs &stubs, const Site &s, u32 met) {
+inline void EmitSlow(Assembler &a, const Stubs &stubs, const Site &place, u32 met) {
+    Site s = place;
+    s.fast = s.far = false;
     if (s.exit) {
         EmitLeave(a, stubs, 0, s.pc, s.list, s.info);
         return;
@@ -1327,6 +1347,8 @@ template <class Env> class Translator {
     struct Known {
         u32 value;
         bool valid, sure;
+        bool even; // a multiple of 4, or an earlier load would have faulted
+        bool stack; // derived from the stack pointer
     } known[16];
 
 public:
@@ -1617,7 +1639,18 @@ private:
         else
             a.Move(h, host, cond);
     }
-    void Forget(u32 g) { known[g].valid = known[g].sure = false; }
+    // The old value stays as a guess for the price of accesses.
+    void Forget(u32 g) { known[g] = {.value = known[g].value}; }
+    bool Stack(u32 g) const { return g == 13 || known[g].stack; }
+    // The value is a multiple of 4, and no other access has to show it.
+    bool Aligned(u32 g) const { return g == 13 || g == 15 || (known[g].sure && !(known[g].value & 3)); }
+    bool Even(u32 g) const { return Aligned(g) || known[g].even; }
+    // The second operand of an ALU instruction or a word access
+    bool EvenOffset(u32 op, bool immediate, u32 value) const {
+        if (immediate)
+            return !(value & 3);
+        return !(op & 0x70) && ((op >> 7 & 31) >= 2 || (!(op >> 7 & 31) && Even(op & 15)));
+    }
 
     // --- control flow ---
     void Charge(u32 n, bool flags) { a.Charge(n, flags); }
@@ -1946,14 +1979,15 @@ private:
                 return true;
             }
             if (ok && rd != 15 && cond == 14) {
-                const bool sure = known[rn].sure;
+                const bool sure = known[rn].sure, even = Even(rn) && !(imm & 3) && code != 13, stack = Stack(rn);
                 Plain(i);
-                known[rd] = {value, true, sure};
+                known[rd] = {value, true, sure, even, stack};
                 return true;
             }
         }
         if (code == 13 && !s && !immediate && !(op & 0xff0) && rd != 15 && cond == 14) {
-            const Known k = (op & 15) == 15 ? Known{PC(i), true, true} : known[op & 15];
+            Known k = (op & 15) == 15 ? Known{PC(i), true, true} : known[op & 15];
+            k.stack = Stack(op & 15);
             Plain(i);
             known[rd] = k;
             return true;
@@ -1979,9 +2013,16 @@ private:
             Join(skip);
             return skip != ~0u;
         }
+        const u32 rot = op >> 7 & 30, v = op & 255;
+        const bool even = cond == 14 && (code == 2 || code == 4) && Even(rn) &&
+                          EvenOffset(op, immediate, rot ? v >> rot | v << (32 - rot) : v);
+        const bool stack = cond == 14 && (code == 2 || code == 4) && Stack(rn);
         Plain(i);
-        if (!test)
+        if (!test) {
             Forget(rd);
+            known[rd].even = even;
+            known[rd].stack = stack;
+        }
         return true;
     }
     void Plain(const Instr &i) {
@@ -2099,13 +2140,13 @@ private:
         Join(skip);
     }
 
-    // Look up the page of the address in "addr". Leaves the host bias in
-    // lr. Condition flags are preserved in r1 if the guest needs them.
-    u32 Guard(unsigned addr, bool store, u32 align, bool flags) {
+    // Look up the page of a store to the address in "addr". Leaves the host
+    // bias in lr. Condition flags are preserved in r1 if the guest needs them.
+    u32 Guard(unsigned addr, u32 align, bool flags) {
         if (flags)
             a.SaveFlags(1);
-        a.Put(0xe1a0e620 | addr);       // mov lr,addr,lsr #12
-        a.Put((store ? 0xe712e10e : 0xe792e10e)); // ldr lr,[r2,+-lr,lsl #2]
+        a.Put(0xe1e0e620 | addr);       // mvn lr,addr,lsr #12
+        a.Put(0xe792e10e);              // ldr lr,[r2,lr,lsl #2]
         a.Put(0xe35e0001);              // cmp lr,#1
         u32 site;
         if (align) {
@@ -2208,6 +2249,9 @@ private:
             }
         };
         const bool shift = immediate && !imm;
+        const bool evenOffset = EvenOffset(half && !immediate ? op & 15 : op, immediate, imm);
+        const bool evenAccess = !pre || evenOffset, even = Even(rn);
+        const bool unsure = !(even && evenAccess);
         if (!wb) {
             addr = base;
             if (!shift) {
@@ -2242,8 +2286,13 @@ private:
         const u32 align = kind == Access::Word ? 2 : kind == Access::Double ? 3
                           : kind == Access::Half || kind == Access::SHalf ? 1 : 0;
         const bool flags = i.live != 0;
-        Reach(stubs.guard[!load][align][Stubs::Slot(addr)][flags],
-              {.pc = i.pc, .info = Access::Pack(cost, rd, kind), .addr = u8(addr), .load = load, .flags = flags});
+        Reach(stubs.guard[align][Stubs::Slot(addr)][flags],
+              {.pc = i.pc, .info = Access::Pack(cost, rd, kind), .addr = u8(addr), .load = load, .flags = flags,
+               .unsure = unsure, .assumed = !unsure && !(Aligned(rn) && immediate), .far = Stack(rn)});
+        // What the block may rely on from here
+        const bool shown = load && kind == Access::Word && evenAccess;
+        if (wb || shown)
+            known[rn].even = op >> 28 == 14 && (even || shown) && (!wb || evenOffset);
         if (load && rd != 15) {
             Forget(rd);
             if (kind == Access::Double)
@@ -2262,13 +2311,17 @@ private:
         Join(skip);
         return true;
     }
-    // Call a guard and do the transfer.
+    // Do a transfer, for a store behind a call of its guard.
     void Reach(u32 guard, Site s) {
+        s.fast = s.load && env.Windowed(s.pc);
+        s.far = s.far && s.fast && env.Far();
+        if (s.load && !s.fast)
+            a.Move(0, s.addr); // where the stub expects it
         s.at = origin + a.used;
-        a.BL(Stub(guard));
-        const u32 from = a.used;
+        if (!s.fast)
+            a.BL(Stub(s.load ? stubs.late : guard));
         EmitAccess(a, s);
-        s.words = a.used - from;
+        s.words = origin + a.used - s.at - 1;
         sites[siteCount++] = s;
     }
     // Access to a device register whose address is known
@@ -2406,7 +2459,7 @@ private:
                           env.DataCost(0, single, 1, false, known[rn].valid, known[rn].value);
         const u32 skip = Skip(i);
         const unsigned addr = Use(i, rn, 0);
-        const u32 site = Guard(addr, true, byte ? 0 : 3, flags);
+        const u32 site = Guard(addr, byte ? 0 : 3, flags);
         Fix &f = Slow(Fix::SlowLoad, site, i, flags);
         f.rd = rd;
         f.access = kind;
@@ -2461,7 +2514,7 @@ private:
             addr = 0;
         }
         const bool flags = i.live != 0;
-        const Site site{.pc = i.pc, .info = cost, .list = regs, .addr = 0, .load = load, .multi = true, .flags = flags};
+        const Site site{.pc = i.pc, .info = cost, .list = regs, .addr = 0, .load = load, .multi = true, .flags = flags, .unsure = rn != 13, .far = Stack(rn)};
         if (direct) {
             if (!load) {
                 Constant(14, port.host);
@@ -2471,7 +2524,7 @@ private:
             EmitAccess(a, site);
         } else {
             a.Move(0, addr);
-            Reach(n > 1 ? stubs.any[!load][flags] : stubs.multi[!load][n][flags], site);
+            Reach(n > 1 ? stubs.any[flags] : stubs.multi[n][flags], site);
         }
         if (wb) {
             const u32 delta = up ? 4 * n : -4 * n;
@@ -2487,6 +2540,8 @@ private:
             else
                 Forget(rn);
         }
+        if (load && !direct && op >> 28 == 14)
+            known[rn].even = true;
         if (load)
             for (u32 m = regs & 0x7fff; m; m &= m - 1)
                 Forget(__builtin_ctz(m));

@@ -53,6 +53,10 @@ void ARMv5::CP15Reset()
     ITCMSetting = 0;
 
     memset(ITCM, 0, ITCMPhysicalSize);
+#ifdef __SYMBIAN32__
+    NDS.JIT.Memory.RemapDTCM(0xFFFFFFFF, 0);
+    DTCM = NDS.JIT.Memory.GetARM9DTCM();
+#endif
     memset(DTCM, 0, DTCMPhysicalSize);
 
     ITCMSize = 0;
@@ -132,6 +136,7 @@ void ARMv5::UpdateDTCMSetting()
     if (newDTCMBase != DTCMBase || newDTCMMask != DTCMMask)
     {
         NDS.JIT.Memory.RemapDTCM(newDTCMBase, newDTCMSize);
+        DTCM = NDS.JIT.Memory.GetARM9DTCM();
         DTCMBase = newDTCMBase;
         DTCMMask = newDTCMMask;
     }

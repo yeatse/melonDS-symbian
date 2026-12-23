@@ -40,6 +40,9 @@
 #  endif
 #else
 # include <array>
+# ifdef __SYMBIAN32__
+#  include "../symbian/cpu/window.h"
+# endif
 #endif
 
 namespace melonDS
@@ -198,19 +201,34 @@ private:
     TinyVector<Mapping> Mappings[memregions_Count] {};
 #else
 public:
+#ifdef __SYMBIAN32__
+    explicit ARMJIT_Memory(melonDS::NDS&);
+    ~ARMJIT_Memory() { belle::window::Close(); }
+#else
     explicit ARMJIT_Memory(melonDS::NDS&) {};
     ~ARMJIT_Memory() = default;
+#endif
     ARMJIT_Memory(const ARMJIT_Memory&) = delete;
     ARMJIT_Memory(ARMJIT_Memory&&) = delete;
     ARMJIT_Memory& operator=(const ARMJIT_Memory&) = delete;
     ARMJIT_Memory& operator=(ARMJIT_Memory&&) = delete;
 
     void Reset() noexcept {}
+#ifdef __SYMBIAN32__
+    void RemapDTCM(u32 newBase, u32 newSize) noexcept { belle::window::PlaceDTCM(newBase, newSize); }
+#else
     void RemapDTCM(u32 newBase, u32 newSize) noexcept {}
+#endif
     void RemapSWRAM() noexcept {}
     void RemapNWRAM(int num) noexcept {}
     void SetCodeProtection(int region, u32 offset, bool protect) noexcept {}
 
+#ifdef __SYMBIAN32__
+    [[nodiscard]] u8* GetMainRAM() const noexcept { return belle::window::MainRAM(); }
+    [[nodiscard]] u8* GetSharedWRAM() const noexcept { return belle::window::SharedWRAM(); }
+    [[nodiscard]] u8* GetARM7WRAM() const noexcept { return belle::window::ARM7WRAM(); }
+    [[nodiscard]] u8* GetARM9DTCM() const noexcept { return belle::window::DTCM(); }
+#else
     [[nodiscard]] u8* GetMainRAM() noexcept { return MainRAM.data(); }
     [[nodiscard]] const u8* GetMainRAM() const noexcept { return MainRAM.data(); }
 
@@ -222,6 +240,7 @@ public:
 
     [[nodiscard]] u8* GetARM9DTCM() noexcept { return DTCM.data(); }
     [[nodiscard]] const u8* GetARM9DTCM() const noexcept { return DTCM.data(); }
+#endif
 
     [[nodiscard]] u8* GetNWRAM_A() noexcept { return NWRAM_A.data(); }
     [[nodiscard]] const u8* GetNWRAM_A() const noexcept { return NWRAM_A.data(); }
@@ -234,10 +253,12 @@ public:
 private:
     // These are accessed as words. A byte array alone may start at any
     // address, and an ARM11 LDM/STM faults unless it is word-aligned.
+#ifndef __SYMBIAN32__
     alignas(32) std::array<u8, MainRAMMaxSize> MainRAM {};
     alignas(32) std::array<u8, ARM7WRAMSize> ARM7WRAM {};
     alignas(32) std::array<u8, SharedWRAMSize> SharedWRAM {};
     alignas(32) std::array<u8, DTCMPhysicalSize> DTCM {};
+#endif
     alignas(32) std::array<u8, NWRAMSize> NWRAM_A {};
     alignas(32) std::array<u8, NWRAMSize> NWRAM_B {};
     alignas(32) std::array<u8, NWRAMSize> NWRAM_C {};

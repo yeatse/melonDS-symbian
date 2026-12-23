@@ -31,9 +31,18 @@ progress of a game, never frame checksums against upstream.
 `recompiler.cpp` is its runtime. Most guest instructions only get other
 register numbers. The interpreter handles what is rare.
 
-- **Memory.** An access looks up a page table. RAM and TCM are read and written
-  directly; device registers, protected pages and pages with code go through
-  the `Slow` functions. Guards and exits are shared stubs, and an exit is
+- **Loads** have no check. `window.h` keeps the RAM of each CPU at a fixed
+  distance from its guest address, so a load is `ldr rd,[r2,address]`. All other
+  addresses are reserved but have no memory. A load there faults once:
+  `Faulted` replaces it by a branch to code that looks at the page table, and
+  uses the `Slow` functions for devices. A word load
+  whose alignment is unknown is an `LDM` of one register, which faults as well.
+- **A DTCM on top of main RAM** (Super Mario 64) is shown `FarBytes` further on,
+  where stack loads go. Its place in main RAM is a hole, so that the ARM7 or
+  DMA fault there instead of reading the wrong memory. No system call may
+  read main RAM directly, because the kernel does not use the handler.
+- **Stores** look up a page table, which also knows protected pages and pages
+  with code. Their guards and the exits are shared stubs, and an exit is
   written only when it is first taken.
 - **Changed code.** `jit_pages.h` records which 128-byte sections of a page hold
   translated code. A write there by a CPU, DMA or a native store drops only the
