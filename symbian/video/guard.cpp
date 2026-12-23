@@ -414,7 +414,7 @@ void Save(const char *name, const char *reason, const char *vertex, const char *
     if (file.Replace(fs, paths::Data(_L("badshader.txt")), EFileWrite) != KErrNone)
         return;
     char line[160];
-    snprintf(line, sizeof(line), "%s\n%s\nbuild " __DATE__ " " __TIME__ "\n", name, reason);
+    snprintf(line, sizeof(line), "%s\n%s\ncommit " MELONDS_COMMIT "\n", name, reason);
     for (const char *text : {static_cast<const char *>(line), "\n==== vertex ====\n", vertex,
                              "\n==== fragment ====\n", fragment})
         Append(file, text);
