@@ -122,7 +122,14 @@ batch. `layers.h` has a small shader for each kind of layer, and one with
 windows, mosaic and extended palettes. `Mixer::Compose` draws from back to
 front. The alpha of the target tells whether a pixel is a second target for
 blending, so blending and brightness run in hardware. Layers under an opaque
-one are left out, and an unchanged screen is reused.
+one are left out, and an unchanged screen is reused. An `Area` limits object
+passes to what the objects cover. If only objects changed, only the places where
+they were and are now are composed again.
+
+Memory of layers and objects that are off is not looked at. A game with 3D on
+both screens moves the same banks in turn, and would upload everything again in
+each frame. `VRAMTaken` tells a set of changes that another one has taken over
+the changes of a bank in between.
 
 Sprite mosaic, BG modes 6 and 7, and direct display of memory are composed line
 by line on the CPU, as upstream does.

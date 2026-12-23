@@ -1702,9 +1702,12 @@ NonStupidBitField<Size/VRAMDirtyGranularity> VRAMTrackingSet<Size, MappingGranul
 {
     NonStupidBitField<Size/VRAMDirtyGranularity> result;
     u16 banksToBeZeroed = 0;
+    u32 missed = 0;
+    for (u32 i = 0; i < 9; i++)
+        missed |= u32(Seen[i] != gpu.VRAMTaken[i]) << i;
     for (u32 i = 0; i < Size / MappingGranularity; i++)
     {
-        if (currentMappings[i] != Mapping[i])
+        if (currentMappings[i] != Mapping[i] || (currentMappings[i] & missed))
         {
             result.SetRange(i*VRAMBitsPerMapping, VRAMBitsPerMapping);
             banksToBeZeroed |= currentMappings[i];
@@ -1755,7 +1758,12 @@ NonStupidBitField<Size/VRAMDirtyGranularity> VRAMTrackingSet<Size, MappingGranul
     {
         u32 num = __builtin_ctz(banksToBeZeroed);
         banksToBeZeroed &= ~(1 << num);
-        gpu.VRAMDirty[num].Clear();
+        if (gpu.VRAMDirty[num])
+        {
+            gpu.VRAMDirty[num].Clear();
+            gpu.VRAMTaken[num]++;
+        }
+        Seen[num] = gpu.VRAMTaken[num];
     }
 
     return result;

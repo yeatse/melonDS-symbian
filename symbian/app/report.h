@@ -100,10 +100,11 @@ public:
         const auto &p = profile::sample;
         const u32 n = std::max<u32>(1, p.frames);
         guard::Log("f=%u fps10=%d core=%u line=%u raster=%u read=%u present=%u swap=%u "
-                   "pcm=%u gl=%u draws=%u batches=%u cpu=%u reads=%u rom=%u verts=%u tex=%u texkb=%u geo=%u vbo=%u",
+                   "pcm=%u gl=%u draws=%u batches=%u cpu=%u reads=%u rom=%u verts=%u tex=%u texkb=%u geo=%u vbo=%u up=%u area=%u",
                    frame, fps, p.core / n, p.lines * 32 / n, p.raster / n, p.readback / n, p.present / n,
                    p.swap / n, p.pcm / n, p.glFrames, p.draws, p.batches, p.cpuLines, p.reads, misses,
-                   p.vertices, p.uploads, p.texBytes >> 10, p.geometry / n, p.vertexUpload / n);
+                   p.vertices, p.uploads, p.texBytes >> 10, p.geometry / n, p.vertexUpload / n,
+                   u32(p.bgBytes + p.objBytes) >> 10, u32(p.area) / (256 * 192 / 100) / n);
         profile::sample = {};
         return true;
     }

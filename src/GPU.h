@@ -37,6 +37,8 @@ template <u32 Size, u32 MappingGranularity>
 struct VRAMTrackingSet
 {
     u16 Mapping[Size / MappingGranularity];
+    // Values of GPU::VRAMTaken when this set last looked at a bank
+    u32 Seen[9] {};
 
     const u32 VRAMBitsPerMapping = MappingGranularity / VRAMDirtyGranularity;
 
@@ -749,6 +751,9 @@ public:
     u32 Unsettled = SettleLines;
 #endif
     NonStupidBitField<128*1024/VRAMDirtyGranularity> VRAMDirty[9] {};
+    // Counts how often a tracking set took over the changes of a bank. Another
+    // set that did not look in between has missed them.
+    u32 VRAMTaken[9] {};
     VRAMTrackingSet<512*1024, 16*1024> VRAMDirty_ABG {};
     VRAMTrackingSet<256*1024, 16*1024> VRAMDirty_AOBJ {};
     VRAMTrackingSet<128*1024, 16*1024> VRAMDirty_BBG {};

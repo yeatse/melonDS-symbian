@@ -38,7 +38,7 @@ struct Shader {
     bool hung;
 } shaders[96];
 unsigned shaderCount;
-bool proving;
+bool proving, tried;
 constexpr TInt JournalSize = 16 * 1024;
 
 void Append(RFile &file, const char *text) {
@@ -55,10 +55,15 @@ Shader *Find(const char *name) {
     for (unsigned i = 0; i < shaderCount; ++i)
         if (!strcmp(shaders[i].name, name))
             return &shaders[i];
-    if (shaderCount == sizeof(shaders) / sizeof(*shaders) || strlen(name) >= sizeof(shaders->name))
+    if (strlen(name) >= sizeof(shaders->name))
         return nullptr;
-    strcpy(shaders[shaderCount].name, name);
-    return &shaders[shaderCount++];
+    // Every version leaves the names of its shaders. The oldest make room.
+    constexpr unsigned Room = sizeof(shaders) / sizeof(*shaders);
+    static unsigned oldest;
+    Shader &shader = shaderCount < Room ? shaders[shaderCount++] : shaders[oldest++ % Room];
+    shader = {};
+    strcpy(shader.name, name);
+    return &shader;
 }
 void Record(const char *what, const char *name) {
     if (!hasJournal)
@@ -118,6 +123,29 @@ void Log(const char *format, ...) {
     line[end] = '\n';
     line[end + 1] = 0;
     Append(log, line);
+}
+
+void Colors(const char *title, const u8 *wanted, unsigned w, unsigned h, unsigned channels, unsigned shift) {
+    std::unique_ptr<u8[]> found(new (std::nothrow) u8[4 * w * h]);
+    if (!found)
+        return;
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, found.get());
+    unsigned less[4]{}, more[4]{};
+    int first = -1;
+    for (unsigned i = 0; i < 4 * w * h; ++i) {
+        const int d = (found[i] >> shift) - (wanted[i] >> shift);
+        if (!d || (i & 3) >= channels)
+            continue;
+        ++(d < 0 ? less : more)[i & 3];
+        if (first < 0)
+            first = i & ~3;
+    }
+    if (first < 0)
+        return Log("colors %s right", title);
+    const u8 *a = found.get() + first, *b = wanted + first;
+    Log("colors %s of %u: less %u %u %u %u more %u %u %u %u, first %u,%u: %u %u %u %u not %u %u %u %u", title, w * h,
+        less[0], less[1], less[2], less[3], more[0], more[1], more[2], more[3], first / 4 % w, first / 4 / w, a[0], a[1],
+        a[2], a[3], b[0], b[1], b[2], b[3]);
 }
 
 void Open() {
@@ -268,7 +296,11 @@ std::string CoarseShader(const char *text) {
             out += line;
         }
     }
-    return out + Coarse(text);
+    // A channel that is not quite a whole number may lose one when it is stored.
+    std::string body = Coarse(text);
+    const size_t main = body.find("void main(");
+    body.replace(main, 10, "void main_(");
+    return out + body + "\nvoid main(){main_();gl_FragColor=floor(clamp(gl_FragColor,0.,1.)*255.)/255.;}\n";
 }
 #endif
 GLuint Compile(const char *title, GLenum type, const char *source) {
@@ -424,6 +456,7 @@ void Save(const char *name, const char *reason, const char *vertex, const char *
 
 Proving::Proving() { proving = true; }
 Proving::~Proving() { proving = false; }
+bool Tried() { return tried; }
 bool Fresh() {
     for (unsigned i = 0; i < shaderCount; ++i)
         if (shaders[i].state != Unknown)
@@ -454,6 +487,7 @@ unsigned Link(const char *title, const char *vertex, const char *fragment,
     if (proving && entry->state == Good)
         return 0;
     const bool trial = entry->state != Good;
+    tried |= trial;
     if (trial)
         Record("begin", name);
     const u32 t = profile::Clock();

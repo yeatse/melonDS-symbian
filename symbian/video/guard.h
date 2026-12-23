@@ -39,6 +39,8 @@ struct Proving {
 };
 // No shader has been tried on this phone.
 bool Fresh();
+// Some shader was tried in this run, as on the first start of a version.
+bool Tried();
 // Any GL error since startup. Nothing may be submitted once this is set.
 bool Lost();
 // Bracket the GL work of one stage. Outside a trial neither does anything
@@ -47,6 +49,9 @@ void Begin(Stage stage);
 void End(Stage stage);
 // Cheap periodic check, called once per presented frame.
 void Frame();
+// Compares the corner of the current framebuffer with what it should hold and
+// logs the differences of each channel. The low bits given by the shift may differ.
+void Colors(const char *title, const melonDS::u8 *wanted, unsigned w, unsigned h, unsigned channels, unsigned shift);
 void Log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // Identify the driver and measure the basic costs which an emulator hides.
 void Describe();

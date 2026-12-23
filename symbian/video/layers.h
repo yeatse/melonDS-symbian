@@ -155,7 +155,7 @@ void main() {
     weight=o.a>191.5?(o.a-192.)*.0625:map.z;
     other=o.a>191.5?1.-weight:map.w;
 #endif
-    gl_FragColor=vec4((c*tone.x+tone.y)*(part.x+part.y*weight),part.z>0.?other:tone.z);
+    gl_FragColor=vec4((c*tone.x+tone.y)*(part.x+part.y*weight),part.z>0.?other:tone.z)+.001;
 }
 )";
 
@@ -188,7 +188,7 @@ void main() {
     vec3 color=vec3(o.r-high*32.,high+8.*rem(o.g,4.,.25),rem(floor(o.g*.25),32.,.03125))*(2./255.);
     vec3 c=mix(mix(wide,plain,rem(floor(o.g*.0625),2.,.5)),color,direct);
     float weight=mix(map.z,(o.a-192.)*.0625,given), other=mix(map.w,1.-weight,given);
-    gl_FragColor=vec4((c*tone.x+tone.y)*(part.x+part.y*weight),mix(tone.z,other,part.z));
+    gl_FragColor=vec4((c*tone.x+tone.y)*(part.x+part.y*weight),mix(tone.z,other,part.z))+.001;
 }
 )";
 

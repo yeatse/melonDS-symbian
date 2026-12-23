@@ -51,7 +51,9 @@ limits. The cause is unknown; without fetches inside branches it works.
 
 ### On the 808
 
-Measured before the last round of CPU work. Rows marked "GPU" are limited by drawing, not by the CPU.
+Measured before the last round of work on the 2D passes. Rows marked "GPU" are
+limited by drawing, not by the CPU. A frame that takes a little too long there
+waits for the next refresh of the display, so the rate falls to 30 at once.
 
 | Scene | Frames per second |
 | --- | --- |
@@ -60,8 +62,9 @@ Measured before the last round of CPU work. Rows marked "GPU" are limited by dra
 | Flight over the town | 54–60 |
 | Title | 54 |
 | Gift box | 50–57 |
-| Mario Kart DS, race | 35–40 |
-| Mario Kart DS, flight over the track (GPU) | 18–23 |
+| Mario Kart DS, race | 58–60 |
+| Mario Kart DS, flight over the track | 51–58 |
+| Mario Kart DS, choice of driver and kart (GPU) | 29–40 |
 
 ### Estimates for the current version
 
@@ -77,9 +80,12 @@ one 64 KB. Layout alone moves them by a few percent between builds.
 | Platinum | 3.2–5.0 | | New Super Mario Bros. | 8.2–11.7 |
 | Spirit Tracks | 4.8–6.9 | | Mario Kart DS | 8.5–13.1 |
 | | | | Mario Kart DS, race | 9.3–14.3 |
+| | | | Mario Kart DS, flight | 6.9 (256 KB) |
 
 ## Lessons
 
+- A small table in front of the one for indirect jumps gains nothing, and
+  neither does a smaller table: the misses only move.
 - **Frames per second on a desktop predict nothing.** Neither do instruction
   counts, once the misses decide.
 - **A cheaper frame can be a slower game.** Slices of 2048 cycles looked faster,

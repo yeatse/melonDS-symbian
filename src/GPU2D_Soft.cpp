@@ -1105,7 +1105,9 @@ void SoftRenderer2D::DrawSprites(u32 line)
 
 #ifdef __SYMBIAN32__
     const u32 mask = 4u << GPU2D.Num;
-    const bool dirty = GPU.PendingLayers & mask;
+    // Changes of object tiles wait until objects are shown. Games that show a
+    // picture on each screen in turn also move the banks in turn.
+    const bool dirty = (GPU.PendingLayers & mask) && GPU2D.OBJEnable;
     if (!dirty)
     {
         // Still latch OAM and OBJ control one line ahead.
@@ -1119,7 +1121,10 @@ void SoftRenderer2D::DrawSprites(u32 line)
     {
         auto objDirty = GPU.VRAMDirty_AOBJ.DeriveState(GPU.VRAMMap_AOBJ, GPU);
 #ifdef __SYMBIAN32__
-        const bool changed = GPU.MakeVRAMFlat_AOBJCoherent(objDirty);
+        auto local = objDirty;
+        belle::compose::DropHeld(GPU.VRAMMap_AOBJ, local.Data, 16);
+        GPU.MakeVRAMFlat_AOBJCoherent(local);
+        const bool changed = objDirty;
         if (belle::compose::Sprites(0, changed ? objDirty.Min() : -1, changed ? objDirty.Max() : -1))
             return;
 #else
@@ -1130,7 +1135,10 @@ void SoftRenderer2D::DrawSprites(u32 line)
     {
         auto objDirty = GPU.VRAMDirty_BOBJ.DeriveState(GPU.VRAMMap_BOBJ, GPU);
 #ifdef __SYMBIAN32__
-        const bool changed = GPU.MakeVRAMFlat_BOBJCoherent(objDirty);
+        auto local = objDirty;
+        belle::compose::DropHeld(GPU.VRAMMap_BOBJ, local.Data, 8);
+        GPU.MakeVRAMFlat_BOBJCoherent(local);
+        const bool changed = objDirty;
         if (belle::compose::Sprites(1, changed ? objDirty.Min() : -1, changed ? objDirty.Max() : -1))
             return;
 #else

@@ -378,6 +378,10 @@ int main() {
         belle::raster::Prove();
         belle::compose::Prove();
     }
+    if (belle::guard::Tried()) {
+        belle::raster::CheckColors();
+        belle::compose::CheckColors();
+    }
     TEntry trace;
     const bool regression = fs.Entry(belle::paths::Private(belle::ReplayName), trace) == KErrNone;
     if (!regression)

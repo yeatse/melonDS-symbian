@@ -8,6 +8,7 @@ class GPU;
 namespace belle::compose {
 bool Start(melonDS::GPU &gpu);
 void Stop();
+void CheckColors(); // logs which colors the GPU gets wrong
 void Prove(); // tries the shaders on a new phone, see guard.h
 void Begin();
 bool Sprites(unsigned engine, int dirtyFirst, int dirtyLast);
@@ -19,6 +20,8 @@ bool SkipLine(unsigned line);
 bool Capturing();
 // Whether a complete capture of this VRAM bank exists only on the GPU.
 bool Held(unsigned bank);
+// Removes the rows of held banks from a set of changes, 16 KiB per page.
+void DropHeld(const melonDS::u32 *map, melonDS::u64 *rows, unsigned pages);
 // Writes a bank back that a capture has left on the GPU. Call it before the
 // CPU, a texture or the ARM7 can see its contents.
 void ReleaseCapture(unsigned bank);
