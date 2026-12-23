@@ -122,6 +122,62 @@ struct GeoSummary
     u32 NearW = 0xFFFFFFFF;    // least W of the W-buffered ones
     s32 FoggyDepth = -1;       // greatest depth of those with fog
 };
+
+// A display list that comes again without a change. The renderer keeps its
+// vertices and lets the GPU transform and light them, so the geometry engine
+// only notes where it goes in a frame.
+struct GeoMesh
+{
+    enum : u8 { Fixed, Lit, Inherited }; // where the color comes from
+    struct Point
+    {
+        s16 X, Y, Z, S, T;
+        u16 Color;
+        s8 Normal[3];
+        u8 Kind : 2, Place : 6; // which of the matrices
+        u8 Light;               // the one that was there with the normal
+        u8 Unused;
+    };
+    // Matrices that a list takes from the stack, and the one it starts with
+    static constexpr u32 MaxPlaces = 16;
+    // A copy in the vertex buffer of the renderer
+    struct Copy
+    {
+        u32 TexParam, TexPalette, Attr, Place, Wrap;
+        s32 Tex[6];
+        u32 Base, Frame, Epoch;
+        u8 Slots[MaxPlaces]; // in the uniforms, for each matrix
+    };
+    std::vector<Point> Points;
+    std::vector<u16> Indices; // triangles as seen from the front
+    std::vector<Copy> Copies;
+    u32 Frame = 0;     // last use
+    u32 Places = 0;
+    u32 Polygons = 0;
+    u8 Kinds = 0;      // a bit for each kind
+    bool Textured = false; // has texture coordinates from the first vertex on
+};
+// What meshes with the same place and light have in common
+struct GeoState
+{
+    s32 Rows[4][4]; // like GPU3D::ClipRows
+    s32 Base[3], Diffuse[3], Vector[3];
+    s32 X, Y, Width, Height;
+};
+struct GeoInstance
+{
+    GeoMesh* Mesh;
+    u32 First; // of the numbers in GeoFrame::Places
+    u32 Attr, TexParam, TexPalette;
+    s32 Tex[6]; // of the texture matrix if it applies to the coordinates
+};
+struct GeoFrame
+{
+    std::vector<GeoState> States;
+    std::vector<GeoInstance> Instances;
+    std::vector<u16> Places; // states of the matrices of each instance
+    void Clear() noexcept { States.clear(); Instances.clear(); Places.clear(); }
+};
 #endif
 
 class GPU3D
@@ -190,6 +246,10 @@ private:
     void Enqueue(u32 cmd, u32 param) noexcept;
     struct DisplayList;
     bool SkipList(DisplayList& list) noexcept;
+    bool CanKeep(DisplayList& list) noexcept;
+    bool NoteBox(const DisplayList& list, u32 part, GeoState& state, u32& nearW, s32& depth) noexcept;
+    static DisplayList* Lists() noexcept;
+    void SweepMeshes() noexcept;
     void SubmitPolygon(Vertex* const* source, u32 beyond) noexcept;
     void SortPolygons() noexcept;
     void SelectBank() noexcept;
@@ -458,6 +518,13 @@ public:
     const GeoVertex* RenderVertices = nullptr;
     const GeoPolygon* RenderPolygons = nullptr;
     GeoSummary RenderSummary {};
+    // Display lists that the renderer has a copy of, apart from the polygons
+    // above. KeepMeshes tells whether the renderer can draw them.
+    GeoFrame Frames[2];
+    GeoFrame* CurFrame = &Frames[0];
+    const GeoFrame* RenderFrame = &Frames[1];
+    bool KeepMeshes = false;
+    u32 MeshFrame = 0, MeshPolygons = 0, MeshPoints = 0;
     u16 RenderOrder[2048] {};
     // Fills RenderPolygonRAM
     void Expand() noexcept;

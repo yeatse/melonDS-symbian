@@ -16,7 +16,8 @@ def pick(name, variable, nth=0):
 
 flat = pick("compose.cpp", "vs")
 quad = "attribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}"
-layer, scene = pick("layers.h", "fragment"), pick("scene.h", "sceneVS")
+layer, scene, mesh = pick("layers.h", "fragment"), pick("scene.h", "sceneVS"), pick("meshes.h", "meshVS")
+texel = pick("scene.h", "texelFS")
 kinds = ["text16", "text256", "affine", "extended", "bitmap8", "bitmap16", "scene", "objects", "flat"]
 tests = [
     ("sprites", pick("compose.cpp", "objectVS"), pick("compose.cpp", "objectFS")),
@@ -28,9 +29,12 @@ for full in ("", "#define FULL\n"):
         source = pick("layers.h", "objectsFull") if full and kind == "objects" else f"#define KIND {i}\n{full}{layer}"
         tests.append((f"layer-{kind}{'-full' if full else ''}", quad, source))
 tests += [
-    ("scene", scene, pick("scene.h", "sceneFS")),
-    ("scene-toon", scene, "#define TOON\n" + pick("scene.h", "sceneFS")),
-    ("scene-attributes", scene, pick("scene.h", "attrFS")),
+    ("scene", scene, texel + pick("scene.h", "sceneFS")),
+    ("scene-toon", scene, "#define TOON\n" + texel + pick("scene.h", "sceneFS")),
+    ("scene-attributes", scene, texel + pick("scene.h", "attrFS")),
+    ("mesh", mesh, texel + pick("scene.h", "sceneFS")),
+    ("mesh-toon", mesh, "#define TOON\n" + texel + pick("scene.h", "sceneFS")),
+    ("mesh-attributes", mesh, texel + pick("scene.h", "attrFS")),
     ("scene-shadow", scene, pick("scene.h", "shadowFS")),
     ("scene-edge", quad, pick("scene.h", "edgeFS")),
     ("scene-fog", quad, pick("scene.h", "fogFS")),
@@ -40,7 +44,7 @@ tests.append(("scene-volume", scene, "precision mediump float;void main(){gl_Fra
 
 def blending(name):
     """The set of blend states in main.cpp that the port uses a shader with."""
-    if name.startswith("scene"):
+    if name.startswith(("scene", "mesh")):
         return 1
     if name.startswith("layer"):
         return 3 if "scene" in name or "objects" in name else 2

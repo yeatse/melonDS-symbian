@@ -73,12 +73,23 @@ The GPU of the phone has hard limits that the compiler does not report. See
 
 ### 3D
 
-Geometry and clipping stay in the core. It takes whole ranges of commands
-(`GPU3D::Feed`), recognizes unchanged lists that were out of view, computes
-light products only when a material or light changes, and transforms vertices
-with hand-written assembly.
+Most display lists come again unchanged in every frame. `GPU3D::SkipList`
+recognizes them by a checksum and leaves out those that are out of view.
+Visible ones become a `GeoMesh`: `meshes.h` keeps their vertices in a GL
+buffer, and the GPU transforms and lights them. A frame only notes the matrices
+and the light (`GeoState`), of which 16 fit into the uniforms at once. Each
+vertex names its place there, so many lists share a draw, and so do the bones
+of a figure. The shader puts vertices on whole pixels like the DS, or gaps
+show between the parts of a figure.
 
-`scene.h` draws the polygon list into a 256×192 texture:
+The geometry engine still takes what a mesh cannot do: lists that change,
+translucent polygons and shadows, specular light or more than one light,
+texture coordinates from normals or positions, and lists that cross the far
+plane. It takes whole ranges of commands (`GPU3D::Feed`) and transforms
+vertices with hand-written assembly. A change of the geometry engine usually
+has to be made in `meshVS` as well.
+
+`scene.h` draws both kinds. For the polygons of the geometry engine it draws the polygon list into a 256×192 texture:
 
 - Small textures share an atlas (`atlas.h`), and opaque polygons are sorted by
   state, which leaves 4 to 6 draws per frame. Translucent ones keep their order.

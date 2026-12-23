@@ -349,6 +349,8 @@ void GPU3D::Reset() noexcept
 #ifdef MELONDS_NDS_ONLY
     Summary = RenderSummary = {};
     RenderNumPolygons = 0;
+    MeshPolygons = MeshPoints = 0;
+    for (GeoFrame& frame : Frames) frame.Clear();
     SelectBank();
 #else
     CurVertexRAM = &VertexRAM[0];
@@ -3316,16 +3318,29 @@ struct GPU3D::DisplayList
 {
     const u32* Words;
     u32 First; // words of the first transfer
-    u32 Count, Sum;
-    s16 Low[3], High[3]; // bounds of the vertices
+    u32 Count;
+    u32 Sums[4]; // one for each quarter
+    // The vertices that use one matrix, with their bounds
+    struct Part
+    {
+        u32 Matrix; // on the stack, or the current one
+        s16 Low[3], High[3];
+    };
+    static constexpr u32 Current = 32;
+    std::vector<Part> Parts;
+    u32 Restored; // the matrix at the end
     u32 Begin, Color, Normal, TexCoord, XY;
     s16 Z;
     u8 Colored, Lit, Textured; // commands seen, the later one of the first two is 2
     bool Closed; // self-contained
     bool Known;  // the fields above are valid
     u8 Misses;
+    u8 Repeats;  // times in a row that it came unchanged
+    bool Refused; // cannot be a mesh
+    GeoMesh* Mesh;
 };
 static constexpr u32 ListBits = 10;
+static std::vector<std::unique_ptr<GeoMesh>> Meshes;
 
 static u32 Checksum(const u32* p, u32 count)
 {
@@ -3346,101 +3361,405 @@ static u32 Checksum(const u32* p, u32 count)
     return a ^ (b << 1 | b >> 31);
 }
 
+// The number of the part for a matrix
+static u32 FindPart(auto& parts, u32 matrix) noexcept
+{
+    for (u32 i = 0; i < parts.size(); i++)
+        if (parts[i].Matrix == matrix) return i;
+    parts.push_back({matrix, {0x7FFF, 0x7FFF, 0x7FFF}, {-0x8000, -0x8000, -0x8000}});
+    return parts.size() - 1;
+}
+
 static bool AnalyzeList(auto& list) noexcept
 {
-        const u32* const words = list.Words;
-        const u32 count = list.Count;
-        s32 low[3] = {0x7FFF, 0x7FFF, 0x7FFF}, high[3] = {-0x8000, -0x8000, -0x8000};
-        s16 pos[3] {};
-        bool begun = false, ended = false, located = false;
-        const u32* p = words;
-        const u32* const end = words + count;
-        while (p < end)
+    s16 pos[3] {};
+    bool begun = false, ended = false, located = false;
+    const u32* p = list.Words;
+    const u32* const end = p + list.Count;
+    u32 matrix = list.Current;
+    list.Parts.clear();
+    while (p < end)
+    {
+        u32 packed = *p++;
+        for (; packed; packed >>= 8)
         {
-            u32 packed = *p++;
-            for (; packed; packed >>= 8)
+            const u32 cmd = packed & 0xFF;
+            if (!cmd) continue;
+            const u32* const q = p;
+            p += CmdNumParams[cmd];
+            if (p > end) return false;
+            bool vertex = true;
+            switch (cmd)
             {
-                const u32 cmd = packed & 0xFF;
-                if (!cmd) continue;
-                const u32* const q = p;
-                p += CmdNumParams[cmd];
-                if (p > end) return false;
-                bool vertex = true;
-                switch (cmd)
-                {
-                case 0x20: list.Color = *q; list.Colored = 2; if (list.Lit) list.Lit = 1; vertex = false; break;
-                case 0x21: list.Normal = *q; list.Lit = 2; if (list.Colored) list.Colored = 1; vertex = false; break;
-                case 0x22: list.TexCoord = *q; list.Textured = 1; vertex = false; break;
-                case 0x23: pos[0] = q[0]; pos[1] = q[0] >> 16; pos[2] = q[1]; located = true; break;
-                case 0x24: pos[0] = q[0] << 6; pos[1] = (q[0] >> 4) & 0xFFC0; pos[2] = (q[0] >> 14) & 0xFFC0; located = true; break;
-                case 0x25: pos[0] = q[0]; pos[1] = q[0] >> 16; break;
-                case 0x26: pos[0] = q[0]; pos[2] = q[0] >> 16; break;
-                case 0x27: pos[1] = q[0]; pos[2] = q[0] >> 16; break;
-                case 0x28:
-                    pos[0] += (s32)(q[0] << 22) >> 22;
-                    pos[1] += (s32)(q[0] << 12) >> 22;
-                    pos[2] += (s32)(q[0] << 2) >> 22;
-                    break;
-                case 0x40: list.Begin = *q; begun = true; ended = false; vertex = false; break;
-                case 0x41: ended = true; vertex = false; break;
-                default: return false; // depends on more than the vertices
-                }
-                if (!vertex) continue;
-                if (!begun || !located) return false;
-                for (u32 i = 0; i < 3; i++)
-                {
-                    low[i] = std::min<s32>(low[i], pos[i]);
-                    high[i] = std::max<s32>(high[i], pos[i]);
-                }
+            case 0x14:
+                matrix = *q & 0x1F;
+                if (matrix == 31) return false;
+                vertex = false;
+                break;
+            case 0x20: list.Color = *q; list.Colored = 2; if (list.Lit) list.Lit = 1; vertex = false; break;
+            case 0x21: list.Normal = *q; list.Lit = 2; if (list.Colored) list.Colored = 1; vertex = false; break;
+            case 0x22: list.TexCoord = *q; list.Textured = 1; vertex = false; break;
+            case 0x23: pos[0] = q[0]; pos[1] = q[0] >> 16; pos[2] = q[1]; located = true; break;
+            case 0x24: pos[0] = q[0] << 6; pos[1] = (q[0] >> 4) & 0xFFC0; pos[2] = (q[0] >> 14) & 0xFFC0; located = true; break;
+            case 0x25: pos[0] = q[0]; pos[1] = q[0] >> 16; break;
+            case 0x26: pos[0] = q[0]; pos[2] = q[0] >> 16; break;
+            case 0x27: pos[1] = q[0]; pos[2] = q[0] >> 16; break;
+            case 0x28:
+                pos[0] += (s32)(q[0] << 22) >> 22;
+                pos[1] += (s32)(q[0] << 12) >> 22;
+                pos[2] += (s32)(q[0] << 2) >> 22;
+                break;
+            case 0x40: list.Begin = *q; begun = true; ended = false; vertex = false; break;
+            case 0x41: ended = true; vertex = false; break;
+            default: return false; // depends on more than the vertices
+            }
+            if (cmd == 0x21) FindPart(list.Parts, matrix);
+            if (!vertex) continue;
+            if (!begun || !located) return false;
+            auto& part = list.Parts[FindPart(list.Parts, matrix)];
+            for (u32 i = 0; i < 3; i++)
+            {
+                part.Low[i] = std::min(part.Low[i], pos[i]);
+                part.High[i] = std::max(part.High[i], pos[i]);
             }
         }
-        if (!ended || !located) return false;
+    }
+    if (!ended || !located) return false;
+    list.Restored = matrix;
+    list.XY = (u16)pos[0] | (u32)(u16)pos[1] << 16;
+    list.Z = pos[2];
+    return true;
+}
+
+// Decodes a list that AnalyzeList has accepted.
+static bool BuildMesh(GeoMesh& mesh, auto& list) noexcept
+{
+    const u32* p = list.Words;
+    const u32* const end = p + list.Count;
+    u32 matrix = list.Current;
+    mesh.Places = list.Parts.size();
+    if (mesh.Places > GeoMesh::MaxPlaces) return false;
+    GeoMesh::Point at {};
+    at.Kind = GeoMesh::Inherited;
+    bool textured = false;
+    u32 mode = 0, first = 0;
+    mesh.Textured = true;
+    const auto close = [&](u32 n) { // the number of vertices since the start
+        const u32 sides = 3 + (mode & 1);
+        u32 v[4];
+        if (mode < 2)
+        {
+            if (n % sides) return true;
+            for (u32 i = 0; i < sides; i++) v[i] = first + n - sides + i;
+        }
+        else if (mode == 2)
+        {
+            if (n < 3) return true;
+            const bool odd = n & 1 ? false : true;
+            v[0] = first + n - (odd ? 2 : 3);
+            v[1] = first + n - (odd ? 3 : 2);
+            v[2] = first + n - 1;
+        }
+        else
+        {
+            if (n < 4 || (n & 1)) return true;
+            v[0] = first + n - 4;
+            v[1] = first + n - 3;
+            v[2] = first + n - 1;
+            v[3] = first + n - 2;
+        }
+        const auto same = [&](u32 a, u32 b) {
+            return !memcmp(&mesh.Points[v[a]], &mesh.Points[v[b]], 6) && mesh.Points[v[a]].Place == mesh.Points[v[b]].Place;
+        };
+        // Triangles without an area are lines, but in a strip they only
+        // lead to the next part.
+        if (sides == 3 && (same(0, 1) || same(1, 2) || same(0, 2))) return mode == 2;
+        mesh.Polygons++;
+        for (u32 i = 2; i < sides; i++)
+        {
+            mesh.Indices.push_back(v[0]);
+            mesh.Indices.push_back(v[i - 1]);
+            mesh.Indices.push_back(v[i]);
+        }
+        return true;
+    };
+    while (p < end)
+        for (u32 packed = *p++; packed; packed >>= 8)
+        {
+            const u32 cmd = packed & 0xFF, * const q = p;
+            p += CmdNumParams[cmd];
+            switch (cmd)
+            {
+            case 0x14: matrix = q[0] & 0x1F; continue;
+            case 0x20: at.Color = q[0] & 0x7FFF; at.Kind = GeoMesh::Fixed; continue;
+            case 0x21:
+                for (u32 i = 0; i < 3; i++) at.Normal[i] = std::min((((s32)(q[0] << (22 - 10 * i)) >> 22) + 2) >> 2, 127);
+                at.Kind = GeoMesh::Lit;
+                at.Light = FindPart(list.Parts, matrix);
+                continue;
+            case 0x22: at.S = q[0]; at.T = q[0] >> 16; textured = true; continue;
+            case 0x23: at.X = q[0]; at.Y = q[0] >> 16; at.Z = q[1]; break;
+            case 0x24: at.X = q[0] << 6; at.Y = (q[0] >> 4) & 0xFFC0; at.Z = (q[0] >> 14) & 0xFFC0; break;
+            case 0x25: at.X = q[0]; at.Y = q[0] >> 16; break;
+            case 0x26: at.X = q[0]; at.Z = q[0] >> 16; break;
+            case 0x27: at.Y = q[0]; at.Z = q[0] >> 16; break;
+            case 0x28:
+                at.X += (s32)(q[0] << 22) >> 22;
+                at.Y += (s32)(q[0] << 12) >> 22;
+                at.Z += (s32)(q[0] << 2) >> 22;
+                break;
+            case 0x40: mode = q[0] & 3; first = mesh.Points.size(); continue;
+            default: continue;
+            }
+            if (mesh.Points.size() >= 4096) return false;
+            at.Place = FindPart(list.Parts, matrix);
+            mesh.Points.push_back(at);
+            mesh.Kinds |= 1 << at.Kind;
+            if (!textured) mesh.Textured = false;
+            if (!close(mesh.Points.size() - first)) return false;
+        }
+    // The two share a uniform of the renderer
+    return !mesh.Indices.empty() && (mesh.Kinds & 6) != 6;
+}
+
+// Forgets meshes that were not used for ten seconds.
+void GPU3D::SweepMeshes() noexcept
+{
+    if (++MeshFrame & 63) return;
+    const auto old = [&](const GeoMesh* m) { return MeshFrame - m->Frame > 600; };
+    DisplayList* const lists = Lists();
+    for (u32 i = 0; i < 2 << ListBits; i++)
+        if (lists[i].Mesh && old(lists[i].Mesh)) lists[i].Mesh = nullptr;
+    std::erase_if(Meshes, [&](const auto& m) { return old(m.get()); });
+}
+
+// Whether the GPU can draw a list. It has to be opaque and to need nothing
+// that only the geometry engine can do.
+bool GPU3D::CanKeep(DisplayList& list) noexcept
+{
+    if (list.Repeats < 3 || list.Refused || !KeepMeshes) return false;
+    const u32 attr = PolygonAttr, format = TexParam >> 26 & 7, source = TexParam >> 30;
+    if ((attr >> 16 & 31) != 31 || (attr & 0x30) == 0x30 || format == 1 || format == 6 || !(attr & 0xC0) ||
+        (format && source > 1))
+        return false;
+    if (!list.Mesh)
+    {
+        auto mesh = std::make_unique<GeoMesh>();
+        if (!BuildMesh(*mesh, list))
+        {
+            list.Refused = true;
+            return false;
+        }
+        list.Mesh = mesh.get();
+        Meshes.push_back(std::move(mesh));
+    }
+    if (format && !list.Mesh->Textured) return false;
+    if (list.Mesh->Kinds & 1 << GeoMesh::Lit)
+    {
+        if ((CurPolygonAttr ^ attr) & 0xF)
+        {
+            CurPolygonAttr = attr;
+            LightsDirty = true;
+        }
+        if (LightsDirty) PrepareLights();
+        if (Lights.Count > 1 || Lights.Shiny) return false;
+    }
+    return true;
+}
+
+// Prepares what the GPU needs for the vertices of one matrix, which is the
+// current one. Returns false if they need the geometry engine.
+bool GPU3D::NoteBox(const DisplayList& list, u32 part, GeoState& state, u32& nearW, s32& depth) noexcept
+{
+    const u32 attr = PolygonAttr;
+    const auto& box = list.Parts[part];
+    if (box.Low[0] <= box.High[0])
+    {
+        // The box in clip space
+        s64 beyond = (s64)ClipRows[2][3] - ClipRows[3][3], least = ClipRows[3][3], most = least;
         for (u32 i = 0; i < 3; i++)
         {
-            list.Low[i] = low[i];
-            list.High[i] = high[i];
+            const s64 w = ClipRows[3][i], d = (s64)ClipRows[2][i] - w;
+            beyond += d * (d > 0 ? box.High[i] : box.Low[i]) >> 16;
+            least += w * (w > 0 ? box.Low[i] : box.High[i]) >> 16;
+            most += w * (w > 0 ? box.High[i] : box.Low[i]) >> 16;
         }
-        list.XY = (u16)pos[0] | (u32)(u16)pos[1] << 16;
-        list.Z = pos[2];
-        return true;
+        // Polygons that cross the far plane disappear as a whole.
+        if (beyond > -8 && !(attr & (1 << 12))) return false;
+        const bool wbuffer = FlushAttributes & 0x2;
+        if (wbuffer || (attr & 0x8000))
+        {
+            // In a perspective, Z = k * W + offset
+            const s32* const z = ClipRows[2];
+            const s32* const w = ClipRows[3];
+            u32 axis = 0;
+            for (u32 i = 1; i < 3; i++)
+                if (std::abs(w[i]) > std::abs(w[axis])) axis = i;
+            double k = 0, offset = 0;
+            if (std::abs(w[axis]) >= 256)
+            {
+                k = (double)z[axis] / w[axis];
+                offset = z[3] - k * w[3];
+            }
+            else if (wbuffer) return false;
+            if (wbuffer)
+            {
+                const double plane = k > -.99 ? -offset / (k + 1) : 0; // W where it is near
+                if (plane < 1 && least < 1) return false;
+                nearW = std::min(nearW, (u32)std::max<s64>(least, (s64)plane));
+            }
+            if (attr & 0x8000)
+                depth = std::max(depth, wbuffer ? (s32)std::min<s64>(most, 0xFFFFFF) : k == 0 || most < 1 ? 0xFFFFFF :
+                    (s32)std::clamp((k + offset / most + 1) * 0x800000, 0., 16777215.));
+        }
+    }
+    memcpy(state.Rows, ClipRows, sizeof(state.Rows));
+    memset(state.Base, 0, sizeof(state.Base) + sizeof(state.Diffuse) + sizeof(state.Vector));
+    if (list.Mesh->Kinds & 1 << GeoMesh::Lit)
+    {
+        if (LightVectorsDirty) PrepareLightVectors();
+        memcpy(state.Base, Lights.Base, sizeof(state.Base));
+        if (Lights.Count)
+        {
+            memcpy(state.Diffuse, Lights.On[0].Diffuse, sizeof(state.Diffuse));
+            memcpy(state.Vector, Lights.On[0].Vector, sizeof(state.Vector));
+        }
+    }
+    else if (list.Mesh->Kinds & 1 << GeoMesh::Inherited)
+        for (u32 i = 0; i < 3; i++) state.Base[i] = (Latch.Color[i] >> 12) << 14;
+    state.X = Viewport[0];
+    state.Y = Viewport[3];
+    state.Width = Viewport[4];
+    state.Height = Viewport[5];
+    return true;
 }
 
 // Called at the start of a list. Its length is known from an earlier frame.
 bool GPU3D::SkipList(DisplayList& list) noexcept
 {
-    const u32 sum = Checksum(list.Words, list.Count);
-    if (!list.Known || list.Sum != sum)
+    // A list that never changes only gets a glance at a quarter of it.
+    bool same = list.Known;
+    const bool settled = same && list.Repeats >= 60;
+    for (u32 i = settled ? MeshFrame & 3 : 0, end = settled ? i + 1 : 4; i < end; i++)
     {
+        const u32 from = list.Count * i >> 2;
+        const u32 sum = Checksum(list.Words + from, (list.Count * (i + 1) >> 2) - from);
+        same &= list.Sums[i] == sum;
+        list.Sums[i] = sum;
+    }
+    if (!same)
+    {
+        if (settled) // the other quarters may be new as well
+            for (u32 i = 0; i < 4; i++)
+            {
+                const u32 from = list.Count * i >> 2;
+                list.Sums[i] = Checksum(list.Words + from, (list.Count * (i + 1) >> 2) - from);
+            }
         // Lists that are built anew all the time do not pay off
         if (list.Known && list.Misses < 255) list.Misses++;
-        list.Sum = sum;
         list.Known = true;
-        list.Closed = false;
+        list.Closed = list.Refused = false;
+        list.Repeats = 0;
+        list.Mesh = nullptr;
         list.Colored = list.Lit = list.Textured = 0;
         if (list.Misses <= 8 || !(list.Misses & 7)) list.Closed = AnalyzeList(list);
     }
+    else if (list.Repeats < 255) list.Repeats++;
     if (!list.Closed) return false;
 
-    UpdateClipMatrix();
-    if (!ClipRowsValid) return false;
-    // Is there a plane that all corners of the box lie beyond? The margin
-    // covers the rounding of the vertices.
-    bool hidden = false;
-    for (u32 axis = 0; axis < 3 && !hidden; axis++)
+    const bool moves = list.Parts.size() > 1 || list.Parts[0].Matrix != list.Current;
+    if (moves && (MatrixMode == 0 || MatrixMode == 3)) return false;
+    bool keep = CanKeep(list), valid = true;
+    s32 before[2][16];
+    if (moves)
     {
-        const s32* const a = ClipRows[axis];
-        const s32* const w = ClipRows[3];
-        s64 above = ((s64)a[3] - w[3] - 8) << 16, below = (-(s64)a[3] - w[3] - 8) << 16;
-        for (u32 i = 0; i < 3; i++)
-        {
-            const s32 up = (a[i] >> 1) - (w[i] >> 1), down = -(a[i] >> 1) - (w[i] >> 1);
-            above += (s64)up * (2 * (up >= 0 ? list.Low[i] : list.High[i]));
-            below += (s64)down * (2 * (down >= 0 ? list.Low[i] : list.High[i]));
-        }
-        hidden = above > 0 || below > 0;
+        memcpy(before[0], PosMatrix, 16*4);
+        memcpy(before[1], VecMatrix, 16*4);
     }
-    if (!hidden) return false;
+    static GeoState states[GeoMesh::MaxPlaces];
+    u32 planes = 0x3F, nearW = Summary.NearW;
+    s32 depth = Summary.FoggyDepth;
+    for (u32 n = 0; n < list.Parts.size(); n++)
+    {
+        const auto& part = list.Parts[n];
+        if (part.Matrix != list.Current)
+        {
+            memcpy(PosMatrix, PosMatrixStack[part.Matrix], 16*4);
+            memcpy(VecMatrix, VecMatrixStack[part.Matrix], 16*4);
+            DirtyClipMatrix();
+        }
+        else if (n) // the matrix at the start
+        {
+            memcpy(PosMatrix, before[0], 16*4);
+            memcpy(VecMatrix, before[1], 16*4);
+            DirtyClipMatrix();
+        }
+        UpdateClipMatrix();
+        valid = ClipRowsValid;
+        if (!valid) break;
+        // Is there a plane that all corners of all boxes lie beyond? The
+        // margin covers the rounding of the vertices.
+        if (part.Low[0] <= part.High[0])
+            for (u32 axis = 0; axis < 3; axis++)
+            {
+                if (!(planes >> (axis * 2) & 3)) continue;
+                const s32* const a = ClipRows[axis];
+                const s32* const w = ClipRows[3];
+                s64 above = ((s64)a[3] - w[3] - 8) << 16, below = (-(s64)a[3] - w[3] - 8) << 16;
+                for (u32 i = 0; i < 3; i++)
+                {
+                    const s32 up = (a[i] >> 1) - (w[i] >> 1), down = -(a[i] >> 1) - (w[i] >> 1);
+                    above += (s64)up * (2 * (up >= 0 ? part.Low[i] : part.High[i]));
+                    below += (s64)down * (2 * (down >= 0 ? part.Low[i] : part.High[i]));
+                }
+                if (above <= 0) planes &= ~(1 << (axis * 2));
+                if (below <= 0) planes &= ~(2 << (axis * 2));
+            }
+        if (keep) keep = NoteBox(list, n, states[n], nearW, depth);
+        if (!keep && !planes) break;
+    }
+    if (!valid || (!planes && !keep))
+    {
+        if (moves)
+        {
+            memcpy(PosMatrix, before[0], 16*4);
+            memcpy(VecMatrix, before[1], 16*4);
+            DirtyClipMatrix();
+        }
+        return false;
+    }
+    if (!planes)
+    {
+        GeoMesh& mesh = *list.Mesh;
+        GeoFrame& frame = *CurFrame;
+        GeoInstance& to = frame.Instances.emplace_back();
+        to = {&mesh, (u32)frame.Places.size(), PolygonAttr, TexParam, TexPalette, {}};
+        if (TexParam >> 30 == 1)
+        {
+            const s32* const m = TexMatrix;
+            const s32 tex[6] = {m[0], m[4], m[8] + m[12], m[1], m[5], m[9] + m[13]};
+            memcpy(to.Tex, tex, sizeof(tex));
+        }
+        for (u32 i = 0; i < mesh.Places; i++)
+        {
+            u32 n = frame.States.size();
+            while (n && memcmp(&frame.States[n - 1], &states[i], sizeof(GeoState))) n--;
+            if (!n)
+            {
+                frame.States.push_back(states[i]);
+                n = frame.States.size();
+            }
+            frame.Places.push_back(n - 1);
+        }
+        mesh.Frame = MeshFrame;
+        MeshPolygons += mesh.Polygons;
+        MeshPoints += mesh.Points.size();
+        Summary.NearW = nearW;
+        Summary.FoggyDepth = depth;
+        Summary.Modes |= 1 << (PolygonAttr >> 4 & 3);
+    }
 
+    if (list.Restored != list.Current) Execute(0x14, &list.Restored);
     Execute(0x40, &list.Begin);
     if (list.Colored == 1) Execute(0x20, &list.Color);
     if (list.Lit) Execute(0x21, &list.Normal);
@@ -3455,6 +3774,12 @@ bool GPU3D::SkipList(DisplayList& list) noexcept
     return true;
 }
 
+GPU3D::DisplayList* GPU3D::Lists() noexcept
+{
+    static DisplayList lists[2 << ListBits];
+    return lists;
+}
+
 // The libraries of most games send a list in pieces of a few hundred bytes.
 // Transfers that follow each other in memory without any other command in
 // between belong together.
@@ -3467,7 +3792,7 @@ u32 GPU3D::FeedList(const u32* words, u32 count) noexcept
         return count;
     }
 
-    static DisplayList lists[2 << ListBits];
+    DisplayList* const lists = Lists();
     if (words != ListEnd || !CurList)
     {
         CurList = nullptr;
@@ -3964,6 +4289,11 @@ void GPU3D::DoSavestateGeometry(Savestate* file) noexcept
         RenderSummary = sums[other];
         RenderVertices = &VertexRAM[6144 * other];
         RenderPolygons = &PolygonRAM[2048 * other];
+        // The next frame brings the meshes back.
+        MeshPolygons = MeshPoints = 0;
+        for (GeoFrame& frame : Frames) frame.Clear();
+        CurFrame = &Frames[cur];
+        RenderFrame = &Frames[other];
     }
 }
 #else
@@ -4017,6 +4347,7 @@ void GPU3D::VBlank() noexcept
                 RenderVertices = CurVertexRAM;
                 RenderPolygons = CurPolygonRAM;
                 RenderSummary = Summary;
+                RenderFrame = CurFrame;
 #endif
                 RenderNumPolygons = NumPolygons;
                 RenderFrameIdentical = false;
@@ -4058,6 +4389,10 @@ void GPU3D::VBlank() noexcept
             Summary = {};
             LastStripPolygon = nullptr;
             SelectBank();
+            CurFrame = &Frames[CurRAMBank ? 1 : 0];
+            CurFrame->Clear();
+            MeshPolygons = MeshPoints = 0;
+            SweepMeshes();
 #else
             CurVertexRAM = &VertexRAM[CurRAMBank ? 6144 : 0];
             CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
@@ -4200,9 +4535,9 @@ u16 GPU3D::Read16(u32 addr) noexcept
         }
 
     case 0x04000604:
-        return NumPolygons;
+        return NumPolygons + MeshPolygons;
     case 0x04000606:
-        return NumVertices;
+        return NumVertices + MeshPoints;
 
     case 0x04000630: return VecTestResult[0];
     case 0x04000632: return VecTestResult[1];
@@ -4238,7 +4573,7 @@ u32 GPU3D::Read32(u32 addr) noexcept
         }
 
     case 0x04000604:
-        return NumPolygons | (NumVertices << 16);
+        return (NumPolygons + MeshPolygons) | (NumVertices + MeshPoints) << 16;
 
     case 0x04000620: return PosTestResult[0];
     case 0x04000624: return PosTestResult[1];

@@ -5,15 +5,24 @@ draw a new picture only every second frame. State of December 2026.
 
 ## Limits of the phone
 
-The Nokia 808 has one ARM11 core at 1.3 GHz, about 21.7M cycles per DS frame.
-A 680 MHz phone such as the N8 has 11.3M. The core cannot use all of that: in a
-Mario Kart race on the 808, drawing, presenting and the system take 5 to 7 ms
-of the 16.7, which leaves about 12 to 14M cycles.
+The Nokia 808 has one ARM11 core at 1.3 GHz, about 16.7 ms or 20M cycles per DS
+frame. A 680 MHz phone such as the N8 has half of that. Measured with the CPU
+probe:
 
-**Cache misses dominate, mostly those of code.** A random access costs about
-350 cycles, including the table walk. So leaving translated code is expensive,
-whatever the code outside does. Count exits, interrupts and slow registers, not
-instructions. There is no documented second-level cache.
+| | Nokia 808 |
+| --- | --- |
+| First level, 32 KB of code and 32 KB of data | 3.5 ns |
+| Second level, 256 KB, hardly disturbed by the GPU | 15–25 ns |
+| Memory | 135–260 ns for data, 115–210 ns for code |
+| Address translation beyond 64 pages | 25 ns more |
+| Writing a whole line, or a part of one | 35 ns, 280 ns |
+| `PLD` | no gain |
+| Unaligned `LDR` | works |
+| Access fault with a handler, then going on | 3–4 µs |
+
+**Cache misses dominate, mostly those of code.** Leaving translated code is
+expensive, whatever the code outside does. Count exits, interrupts and slow
+registers, not instructions.
 
 ### Limits of the GPU
 
@@ -29,7 +38,10 @@ first draw fails or hangs.
 
 Vertex shaders have 10 live `vec4` and 13 dynamic uniform reads. For 256×192
 pixels a plain texture takes 0.4 ms, a text layer 1.4 ms, a dependent fetch
-about 1.3 ms, an upload 2 ms and `glReadPixels` 4.4 ms. `glGetError` waits for
+about 1.3 ms, an upload 2 ms and `glReadPixels` 4.4 ms. A draw costs the CPU
+10 µs, or up to 150 µs with changes of state, and the GPU 0.15 to 0.3 ms.
+Setting 90 `vec4` uniforms takes 60 to 100 µs. Adding a few KB to a buffer that
+the GPU is reading takes less than 0.25 ms. `glGetError` waits for
 the GPU, about 0.125 ms.
 
 One sprite shader hung the GPU without an error although it was within these

@@ -77,8 +77,7 @@ struct Raster {
         }
         glBindRenderbuffer(GL_RENDERBUFFER, 0);
         gpu_stats::Bind(0);
-        RDebug::Printf("melonDS FBO status=%x depth=%u err=%x", status,
-                       depthFormat == GL_DEPTH_COMPONENT16 ? 16 : 24, error);
+        guard::Log("FBO status=%x depth=%u err=%x", status, depthFormat == GL_DEPTH_COMPONENT16 ? 16 : 24, error);
         if (status != GL_FRAMEBUFFER_COMPLETE || error)
             return false;
         scene.reset(new (std::nothrow) Scene(atlas));
@@ -247,12 +246,13 @@ bool Render(u32 *dst, unsigned stride) {
     r.pitch = stride;
     ++r.revision;
     // The clear plane is a bitmap in texture memory. Hardly any game uses it.
-    if (r.g.RenderDispCnt & 0x4000) {
+    r.g.KeepMeshes = !(r.g.RenderDispCnt & 0x4000);
+    if (!r.g.KeepMeshes) {
         ++profile::sample.clearBitmap;
         return false;
     }
     // Do not clear on the GPU merely to read the clear color back.
-    if (wanted && !r.g.RenderNumPolygons)
+    if (wanted && !r.g.RenderNumPolygons && r.g.RenderFrame->Instances.empty())
         return false;
     guard::Use use(guard::Triangles);
     // Start over with empty pages when the atlas is full. They hold more than

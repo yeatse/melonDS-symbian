@@ -4,6 +4,7 @@
 #include "GPU3D.h"
 #include "atlas.h"
 #include "guard.h"
+#include "meshes.h"
 #include "gpu_stats.h"
 #include "../app/profile.h"
 #include <GLES2/gl2.h>
@@ -169,13 +170,16 @@ struct Scene {
     struct Program {
         GLuint name = 0;
         GLint highlight = -1, near = -1, scale = -1, clear = -1, amount = -1, color = -1, range = -1;
+        GLint rows = -1;
         u32 page = ~0u; // that the scale belongs to
         ~Program() {
             if (name)
                 glDeleteProgram(name);
         }
         bool Init(const char *title, const char *vs, const std::string &fs, bool quad = false) {
-            name = quad ? guard::Link(title, vs, fs.c_str(), {"pos"}, guard::Associated)
+            name = vs == meshVS ? guard::Link(title, vs, fs.c_str(), {"spot", "color", "place", "info", "shape", "st", "wrap"},
+                                              guard::Associated)
+                   : quad ? guard::Link(title, vs, fs.c_str(), {"pos"}, guard::Associated)
                         : guard::Link(title, vs, fs.c_str(), {"spot", "depth", "color", "place", "info", "wrap"},
                                       guard::Associated);
             if (!name)
@@ -193,9 +197,11 @@ struct Scene {
             amount = glGetUniformLocation(name, "amount");
             color = glGetUniformLocation(name, "color");
             range = glGetUniformLocation(name, "range");
+            rows = glGetUniformLocation(name, "m");
             return true;
         }
-    } plain, toon, attr, volume, shadow, edge, fog;
+    } plain, toon, attr, volume, shadow, edge, fog, meshPlain, meshToon, meshAttr;
+    Meshes meshes;
     Atlas &atlas;
     GLuint ramps = 0, attrs = 0, volumes = 0, attrFbo = 0, volumeFbo = 0, corners = 0;
     // Vertices and indices. The frames before may still be in use by the GPU.
@@ -227,7 +233,9 @@ struct Scene {
                toon.Init("scene-toon", sceneVS, "#define TOON\n" + texel + sceneFS) &
                attr.Init("scene-attributes", sceneVS, texel + attrFS) & volume.Init("scene-volume", sceneVS, volumeFS) &
                shadow.Init("scene-shadow", sceneVS, shadowFS) & edge.Init("scene-edge", quadVS, edgeFS, true) &
-               fog.Init("scene-fog", quadVS, fogFS, true);
+               fog.Init("scene-fog", quadVS, fogFS, true) & meshPlain.Init("mesh", meshVS, texel + sceneFS) &
+               meshToon.Init("mesh-toon", meshVS, "#define TOON\n" + texel + sceneFS) &
+               meshAttr.Init("mesh-attributes", meshVS, texel + attrFS);
     }
     bool Init(GLuint depth) {
         if (!Programs())
@@ -256,6 +264,7 @@ struct Scene {
         };
         image(ramps, 64, 2, rampData);
         glGenBuffers(6, buffers[0]);
+        meshes.Init();
         static constexpr float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
         glGenBuffers(1, &corners);
         glBindBuffer(GL_ARRAY_BUFFER, corners);
@@ -376,6 +385,7 @@ struct Scene {
         for (int i = 0; i < 6; ++i)
             glEnableVertexAttribArray(i);
         glBindBuffer(GL_ARRAY_BUFFER, buffers[turn][0]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[turn][1]);
         const auto at = [](std::size_t offset) { return reinterpret_cast<const void *>(offset); };
         glVertexAttribPointer(0, 4, GL_SHORT, GL_FALSE, sizeof(Point), at(offsetof(Point, x)));
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Point), at(offsetof(Point, z)));
@@ -396,7 +406,7 @@ struct Scene {
         profile::sample.vertices += pointCount;
     }
     static void NoPointers() {
-        for (int i = 1; i < 6; ++i)
+        for (int i = 1; i < 7; ++i)
             glDisableVertexAttribArray(i);
     }
     void Quad() {
@@ -427,6 +437,16 @@ struct Scene {
         pointCount = looseCount = indexCount = 0;
         u32 lastParam = ~0u, lastPalette = 0;
         const Tile *tile = nullptr;
+        const auto keep = [&](u32 param, u32 palette) -> const Tile & {
+            param = textured && (param & 0x1c000000) ? param & 0x3fffffff : 0;
+            return Lookup(cache, param, param ? palette : 0);
+        };
+        if (!meshes.Collect(*g.RenderFrame, g.RenderAlphaRef, near, keep)) {
+            // The buffer is full of meshes that have gone.
+            meshes.Restart();
+            if (!meshes.Collect(*g.RenderFrame, g.RenderAlphaRef, near, keep))
+                return false;
+        }
         auto find = [&](const GeoPolygon &p, bool texture = true) {
             const u32 param = texture && textured && (p.TexParam & 0x1c000000) ? p.TexParam & 0x3fffffff : 0,
                       palette = param ? p.TexPalette : 0;
@@ -524,10 +544,9 @@ struct Scene {
         glClearDepthf(Depth(clearZ));
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         profile::sample.geometry += profile::Clock() - began;
-        if (indexCount) {
+        if (indexCount)
             Upload();
-            Pointers();
-        }
+        meshes.Upload();
         glPolygonOffset(0, near > 0 ? -64 : -512);
         const Program *used = nullptr;
         u32 page = ~0u, state = ~0u, blending = ~0u;
@@ -549,10 +568,7 @@ struct Scene {
                 p.page = size;
             }
         };
-        auto run = [&](const Batch &b) {
-            if (!b.count)
-                return;
-            bind(b.mode & Toon ? toon : plain, b.page);
+        auto prepare = [&](const Batch &b) {
             if (state != (b.mode & ~Toon)) {
                 state = b.mode & ~Toon;
                 const bool blended = b.mode & Blended;
@@ -563,6 +579,12 @@ struct Scene {
                     (blended ? glEnable : glDisable)(GL_BLEND);
                 blending = blended;
             }
+        };
+        auto run = [&](const Batch &b) {
+            if (!b.count)
+                return;
+            bind(b.mode & Toon ? toon : plain, b.page);
+            prepare(b);
             Elements(b.first, b.count);
         };
         if (all.Modes & 4) {
@@ -572,10 +594,51 @@ struct Scene {
         // Alpha stays associated. DISP3DCNT bit 3 off: colors are replaced.
         const GLenum rest = disp & 8 ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO;
         glBlendFuncSeparate(GL_SRC_ALPHA, rest, GL_ONE, disp & 8 ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO);
-        for (const u32 front : {0u, 0x4000u})
+        // Which of the two kinds of vertices the pointers are for
+        enum { None, Meshed, Loose } bound = None;
+        auto loosely = [&] {
+            if (bound == Loose || !indexCount)
+                return;
+            if (bound == Meshed) {
+                glDisable(GL_CULL_FACE);
+                glDisableVertexAttribArray(6);
+            }
+            bound = Loose;
+            Pointers();
+        };
+        u32 loaded[3] = {~0u, ~0u, ~0u}; // the palette in each of the programs
+        auto mesh = [&](Program &p, const Meshes::Draw &d) {
+            if (bound != Meshed) {
+                glEnable(GL_CULL_FACE);
+                glFrontFace(GL_CW);
+                meshes.Pointers();
+                bound = Meshed;
+            }
+            bind(p, d.page);
+            u32 &palette = loaded[&p == &meshPlain ? 0 : &p == &meshToon ? 1 : 2];
+            if (palette != d.palette) {
+                const auto &from = meshes.palettes[palette = d.palette];
+                glUniform4fv(p.rows, from.used * Meshes::Rows, from.rows[0]);
+            }
+            Elements(d.first, d.count);
+        };
+        if ((all.Modes & 4) && !meshes.draws.empty()) {
+            begin(meshToon);
+            glUniform1f(meshToon.highlight, disp & 2 ? 1 : 0);
+        }
+        for (const u32 front : {0u, 0x4000u}) {
+            for (const auto &d : meshes.draws)
+                if ((d.mode & 0x4000) == front) {
+                    const Batch b{d.page, d.mode, 0, 0};
+                    prepare(b);
+                    mesh(d.mode & Toon ? meshToon : meshPlain, d);
+                }
             for (u32 k = 0; k < solids; ++k)
-                if ((batches[k].mode & 0x4000) == front)
+                if ((batches[k].mode & 0x4000) == front && batches[k].count) {
+                    loosely();
                     run(batches[k]);
+                }
+        }
 
         if (edges || mist || shadows) {
             gpu_stats::Bind(attrFbo);
@@ -587,15 +650,27 @@ struct Scene {
             begin(attr);
             glUniform1f(attr.near, near);
             glDepthFunc(GL_EQUAL);
-            for (const u32 front : {0x4000u, 0u})
+            if (!meshes.draws.empty()) {
+                begin(meshAttr);
+                glUniform1f(meshAttr.near, near);
+            }
+            for (const u32 front : {0x4000u, 0u}) {
+                for (const auto &d : meshes.draws)
+                    if ((d.mode & 0x4000) == front) {
+                        (front ? glEnable : glDisable)(GL_POLYGON_OFFSET_FILL);
+                        mesh(meshAttr, d);
+                    }
                 for (u32 k = solids; k--;) {
                     const Batch &b = batches[k];
                     if ((b.mode & 0x4000) != front || !b.count)
                         continue;
+                    loosely();
                     bind(attr, b.page);
                     (front ? glEnable : glDisable)(GL_POLYGON_OFFSET_FILL);
                     Elements(2 * forward - b.first - b.count, b.count);
                 }
+            }
+            glDisable(GL_CULL_FACE);
             gpu_stats::Bind(target);
             glActiveTexture(GL_TEXTURE3);
             glBindTexture(GL_TEXTURE_2D, attrs);
@@ -610,8 +685,7 @@ struct Scene {
                 // Antialiasing lets about half of the background through.
                 glUniform1f(edge.amount, disp & 16 ? 17.f / 32 : 1);
                 Quad();
-                if (total > solids)
-                    Pointers();
+                bound = None;
                 glEnable(GL_DEPTH_TEST);
                 glBlendFuncSeparate(GL_SRC_ALPHA, rest, GL_ONE, disp & 8 ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO);
             }
@@ -621,6 +695,7 @@ struct Scene {
             const auto &b = batches[k];
             if (!b.count)
                 continue;
+            loosely();
             if (b.mode & Volume) {
                 if (!inside) {
                     gpu_stats::Bind(volumeFbo);
@@ -658,6 +733,7 @@ struct Scene {
         }
         if (inside)
             gpu_stats::Bind(target);
+        glDisable(GL_CULL_FACE);
         glDisable(GL_POLYGON_OFFSET_FILL);
         glDepthMask(GL_TRUE);
         glDisable(GL_DEPTH_TEST);
