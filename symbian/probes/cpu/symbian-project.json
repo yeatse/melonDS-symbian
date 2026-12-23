@@ -1,0 +1,10 @@
+{
+  "preferences": {
+    "name": "cpuprobe",
+    "uid3": 3795670026,
+    "architecture": "armv6",
+    "timer_tasks": true,
+    "ide": "none",
+    "port": 24692
+  }
+}

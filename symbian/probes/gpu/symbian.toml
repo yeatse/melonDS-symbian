@@ -1,0 +1,18 @@
+[project]
+name = "gpuprobe"
+kind = "e32-import"
+cmake_preset = "symbian-pic"
+uid3 = 0xe23d5409
+capabilities = []
+
+[package]
+uid = 0xe23d5409
+name = "GPU Probe"
+vendor = "Local development"
+executable_name = "gpuprobe.exe"
+version = [1, 0, 0]
+
+[application]
+caption = "GPU Probe"
+short_caption = "GPU Probe"
+icon = "icon.svg"

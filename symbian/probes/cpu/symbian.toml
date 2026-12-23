@@ -1,0 +1,18 @@
+[project]
+name = "cpuprobe"
+kind = "e32-import"
+cmake_preset = "symbian-pic"
+uid3 = 0xe23d540a
+capabilities = []
+
+[package]
+uid = 0xe23d540a
+name = "CPU Probe"
+vendor = "Local development"
+executable_name = "cpuprobe.exe"
+version = [1, 0, 0]
+
+[application]
+caption = "CPU Probe"
+short_caption = "CPU Probe"
+icon = "icon.svg"
