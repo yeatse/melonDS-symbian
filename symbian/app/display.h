@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <array>
+#include <memory>
+#include "ui.h"
+#include "symbian/api/display/window_surface.h"
+#include "symbian/api/display/gles_window_context.h"
+
+namespace belle {
+unsigned CompileShader(unsigned type, const char *src);
+namespace display = symbian::api::display;
+struct Input {
+    // Game: DS keys, and the stylus or -1
+    unsigned buttons = 0;
+    int x = -1, y = -1;
+    bool menu = false; // the menu key was pressed
+    bool swap = false; // the upper screen was tapped
+    // Library and menu: the first finger in window coordinates. A quick tap
+    // may begin and end in the same poll.
+    struct {
+        int x = 0, y = 0;
+        bool down = false, began = false, ended = false;
+    } touch;
+    bool page = false; // fingers go to touch instead of the DS
+    bool focused = true, refresh = false;
+};
+
+// One texture of the library or the menu
+struct Sprite {
+    unsigned id = 0;
+    int w = 0, h = 0;
+};
+
+class Display {
+  public:
+    bool Init();
+    bool Poll(Input &input);
+    bool Draw(void *top, void *bottom, const Input &input, int fps);
+    void ResetInput();
+    void Turn(bool toLandscape);
+    bool swapped = false; // the lower screen is the large one
+
+    // Pages are drawn from sprites between Begin and End. Everything is
+    // opaque; gain darkens towards the black background.
+    void Upload(Sprite &sprite, const ui::Canvas &canvas);
+    void Release(Sprite &sprite);
+    void Begin();
+    void Put(const Sprite &sprite, float x, float y, float gain = 1);
+    void PutGame(float gain); // the last picture of both screens
+    bool End();
+
+  private:
+    struct Contact {
+        enum { Up, Stylus, Keys, Upper, Ignored } kind = Up;
+        unsigned buttons = 0;
+        int x = -1, y = -1;
+    };
+    std::array<Contact, 10> fingers{};
+    int first = -1; // the finger that pages follow
+    unsigned keys = 0;
+    std::unique_ptr<display::WindowSurface> window;
+    std::unique_ptr<display::GlesWindowContext> context;
+    unsigned textures[3]{}, screens[2]{}, game = 0, plain = 0;
+    int width = 0, height = 0, scale = -1, gameGain = -1, plainGain = -1;
+    const void *previous[2]{};
+    bool stale = true, landscape = false;
+    int built = -1; // orientation of the pad texture
+    bool Resize();
+    void Prepare();
+    void ClearInput();
+    void Quad(float x, float y, float w, float h, float u0 = 0, float u1 = 1);
+    void Screens(float gain);
+};
+} // namespace belle

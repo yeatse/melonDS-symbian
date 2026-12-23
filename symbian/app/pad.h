@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "ui.h"
+#include <cstdint>
+
+namespace belle::pad {
+enum Button : unsigned {
+    A = 1,
+    B = 2,
+    Select = 4,
+    Start = 8,
+    Right = 16,
+    Left = 32,
+    Up = 64,
+    Down = 128,
+    R = 256,
+    L = 512,
+    X = 1024,
+    Y = 2048,
+    Menu = 4096 // the call key of the phone, not on the pad
+};
+// What the pad shows. It is repainted where two states differ.
+struct State {
+    unsigned buttons = 0;
+    int rate = -1; // frames per second, -1 hides them
+    bool mic = false;
+    int volume = -1; // 0 to 10 for a moment after a change
+    bool operator==(const State &) const = default;
+};
+struct Patch {
+    int x = 0, y = 0, w = 0, h = 0;
+    const std::uint32_t *data = nullptr;
+};
+void Build(bool landscape);
+// Draws a state over the previous one and returns the smallest box around
+// all changes, or the whole pad.
+Patch Update(const State &state, bool all);
+unsigned Hit(int x, int y);
+void Meter(ui::Canvas &canvas, int cx, int cy, int volume);
+} // namespace belle::pad

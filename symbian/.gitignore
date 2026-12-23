@@ -1,0 +1,5 @@
+.symbian/
+.idea/workspace.xml
+sdk-location.json
+compile_commands.json
+__pycache__/

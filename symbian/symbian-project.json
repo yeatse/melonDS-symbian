@@ -1,0 +1,10 @@
+{
+  "preferences": {
+    "name": "melonds",
+    "uid3": 3795670024,
+    "architecture": "armv6",
+    "timer_tasks": true,
+    "ide": "none",
+    "port": 24691
+  }
+}

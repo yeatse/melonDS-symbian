@@ -1,0 +1,18 @@
+[project]
+name = "melonds"
+kind = "e32-import"
+cmake_preset = "symbian-pic"
+uid3 = 0xe23d5408
+capabilities = ["UserEnvironment"]
+
+[package]
+uid = 0xe23d5408
+name = "melonDS"
+vendor = "Local development"
+executable_name = "melonds.exe"
+version = [0, 5, 0]
+
+[application]
+caption = "melonDS"
+short_caption = "melonDS"
+icon = "icon.svg"
