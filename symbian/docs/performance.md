@@ -37,9 +37,9 @@ limits. The cause is unknown; without fetches inside branches it works.
 
 ## Results
 
-### On the 808 (rel12)
+### On the 808
 
-Rows marked "GPU" are limited by drawing, not by the CPU.
+Measured before the last round of CPU work. Rows marked "GPU" are limited by drawing, not by the CPU.
 
 | Scene | Frames per second |
 | --- | --- |
@@ -55,7 +55,7 @@ Rows marked "GPU" are limited by drawing, not by the CPU.
 
 Not yet confirmed on a phone. Values are millions of cycles per DS frame from a
 cache simulation of the whole program, with 110 cycles per miss, 20 per write
-and 60 per table walk, fitted to the log of rel12. Layout alone moves them by
+and 60 per table walk, fitted to a log of the phone. Layout alone moves them by
 ±1M between builds.
 
 | Scene | M cycles | | Scene | M cycles |

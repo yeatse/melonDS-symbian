@@ -71,7 +71,7 @@ that is C:), otherwise the first one found from E: on, and C: last.
 
 | File | Contents |
 | --- | --- |
-| `log.txt` | GPU driver, benchmarks at the start, then a line every two seconds with the time spent per frame. Older sessions move to `log-old.txt` |
+| `log.txt` | Commit of the build, GPU driver, benchmarks at the start, then a line every two seconds with the time spent per frame. Older sessions move to `log-old.txt` |
 | `gpu.txt` | Which shaders and drawing stages have worked on this phone |
 | `badshader.txt` | Source and error of a shader the GPU refused |
 

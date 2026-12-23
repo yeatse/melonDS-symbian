@@ -140,7 +140,7 @@ void Open() {
     TTime t;
     t.HomeTime();
     const TDateTime d = t.DateTime();
-    Log("start %04d-%02d-%02d %02d:%02d build " __DATE__ " " __TIME__, d.Year(), int(d.Month()) + 1,
+    Log("start %04d-%02d-%02d %02d:%02d commit " MELONDS_COMMIT, d.Year(), int(d.Month()) + 1,
         d.Day() + 1, d.Hour(), d.Minute());
     if (hasJournal)
         ReadJournal();

@@ -49,6 +49,13 @@ else()
     PROPERTY INTERFACE_LINK_LIBRARIES "Symbian::OpenC;Symbian::Streams")
   target_link_libraries(melonds PRIVATE Symbian::FileServer Symbian::GlesDisplay Symbian::GLES2
     Symbian::PortableFreeType Symbian::PortablePng Symbian::PortableJpeg)
+  # The log names the commit. Every commit or checkout configures again.
+  execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=8 HEAD
+    OUTPUT_VARIABLE commit OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --path-format=absolute --git-path logs/HEAD
+    OUTPUT_VARIABLE commit_log OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${commit_log}")
+  set_property(SOURCE video/guard.cpp APPEND PROPERTY COMPILE_DEFINITIONS MELONDS_COMMIT="${commit}")
   option(MELONDS_BENCH_CHECKPOINT "Resume private regression traces from a trusted local checkpoint" OFF)
   if(MELONDS_BENCH_CHECKPOINT)
     set_property(SOURCE app/main.cpp cpu/recompiler.cpp APPEND PROPERTY COMPILE_DEFINITIONS MELONDS_BENCH_CHECKPOINT)

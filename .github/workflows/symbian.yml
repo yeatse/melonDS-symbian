@@ -1,0 +1,56 @@
+name: Symbian
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SDK_REPO: yeatse/symbian-platform
+  SDK_VERSION: 0.3.4
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      # From 3.14 on, the SDK package does not pull in Qt on Linux.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
+      - name: Install the Symbian SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/download" "$RUNNER_TEMP/sdk"
+          gh release download "v$SDK_VERSION" -R "$SDK_REPO" -D "$RUNNER_TEMP/download" \
+            -p "symbian-sdk-$SDK_VERSION-linux-x86_64.tar.gz" -p '*-cp314-cp314-manylinux*x86_64.whl'
+          tar -xzf "$RUNNER_TEMP"/download/symbian-sdk-*.tar.gz -C "$RUNNER_TEMP/sdk"
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install "$RUNNER_TEMP"/download/*.whl
+
+      - name: Build the package
+        env:
+          SYMBIAN_SDK: ${{ runner.temp }}/sdk
+          SYMBIAN_CLI: ${{ runner.temp }}/venv/bin/symbian
+        run: |
+          symbian/build.sh
+          echo "NAME=melonds-$(git rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: symbian/.symbian/package/melonds.sisx
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}-elf
+          path: symbian/.symbian/build/cmake/melonds.elf
+          if-no-files-found: error

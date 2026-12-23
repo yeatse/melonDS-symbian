@@ -27,6 +27,12 @@ The SDK compiles every source file below `symbian/`. `CMakeLists.txt` takes
 | `MELONDS_BENCH_CHECKPOINT` | Development build with snapshots, frame dumps and frame marks. Off in releases |
 | `MELONDS_COARSE_DIVISION` | Makes shader divisions wrong by this many units of 2^-23, as on the phone |
 
+Every push builds the package on GitHub (`.github/workflows/symbian.yml`). The
+artifact `melonds-<commit>` holds the unsigned package; `melonds-<commit>-elf`
+holds the symbols to resolve a crash address. The first line of a session in
+`log.txt` names the same commit. A local build names the commit it started from
+and does not show uncommitted changes.
+
 ## Tests without a game
 
 ```sh
