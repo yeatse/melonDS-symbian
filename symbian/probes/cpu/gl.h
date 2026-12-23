@@ -230,6 +230,43 @@ void Geometry() {
         glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(list), list);
         draw(1, 0)(0);
     });
+    // A large buffer that stays, and a mesh added to it now and then while
+    // the frame before may still be drawn from it.
+    constexpr int Large = 1 << 20;
+    glBindBuffer(GL_ARRAY_BUFFER, buffers[3]);
+    glBufferData(GL_ARRAY_BUFFER, Large, nullptr, GL_STATIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(list), list);
+    pointers();
+    Measure("vertices in a buffer of 1 MB", 1, draw(1, 90));
+    for (const int bytes : {2048, 16384}) {
+        u32 worst = 0, sum = 0;
+        char name[80];
+        snprintf(name, sizeof(name), "1 MB buffer, %d bytes written in each frame", bytes);
+        Measure(name, 1, [&](int) {
+            static int at;
+            const u32 start = Now();
+            glBufferSubData(GL_ARRAY_BUFFER, sizeof(list) + (at++ % 32) * 16384, bytes, list);
+            const u32 took = Now() - start;
+            worst = std::max(worst, took);
+            sum += took;
+            draw(1, 90)(0);
+        });
+        Log("  writing alone: mean %u us, worst %u us", sum / 28, worst);
+        // Without waiting for the GPU between the frames
+        sum = worst = 0;
+        for (int i = 0; i < 24; ++i) {
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            draw(4, 90)(0);
+            glFlush();
+            const u32 start = Now();
+            glBufferSubData(GL_ARRAY_BUFFER, sizeof(list) + i * 16384, bytes, list);
+            const u32 took = Now() - start;
+            worst = std::max(worst, took);
+            sum += took;
+        }
+        glFinish();
+        Log("  while the GPU draws from it: mean %u us, worst %u us", sum / 24, worst);
+    }
     glDisable(GL_DEPTH_TEST);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
