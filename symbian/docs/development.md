@@ -78,7 +78,7 @@ exactly, does not model caches, and its frame rate says nothing about a phone.
 ### Faults
 
 Translated loads depend on faults that reach the handler of the thread. This
-needs an SDK newer than 0.3.4 and an EKA2L1 that delivers memory aborts. A line
+needs SDK 0.3.5 and an EKA2L1 that delivers memory aborts. A line
 `melonDS fault` in the log is one that nobody expected, and ends the program.
 
 ### Alignment
@@ -196,5 +196,5 @@ their folder makes the package.
 - `probes/cpu` (CPU Probe, `0xE23D540A`, `cpuprobe2.txt`) takes half a minute;
   the screen is blue while it works and green at the end. It measures the clock,
   the caches with an idle and a busy GPU, vertices that the GPU transforms, and
-  whether a program can go on after an access fault. That needs an SDK later
-  than 0.3.4; EKA2L1 ends the thread instead.
+  whether a program can go on after an access fault. That needs SDK
+  0.3.5; EKA2L1 ends the thread instead.
