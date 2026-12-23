@@ -3,6 +3,7 @@
 #include "layout.h"
 #include "ui.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -21,42 +22,101 @@ struct Plan {
     Key keys[8];
 };
 constexpr Plan plans[2] = {
-    {66, 96, 56, 19, 180, 18,
-     {{327, 95, 48, 48, A, u"A", 23}, {292, 130, 48, 48, B, u"B", 23},
-      {292, 60, 48, 48, X, u"X", 23}, {257, 95, 48, 48, Y, u"Y", 23},
-      {58, 18, 96, 32, L, u"L", 17}, {302, 18, 96, 32, R, u"R", 17},
-      {153, 137, 48, 30, Select, u"SELECT", 11}, {207, 137, 48, 30, Start, u"START", 11}}},
-    // Landscape: left strip, then right strip
-    {80, 192, 66, 22, 80, 88,
-     {{281, 192, 56, 56, A, u"A", 26}, {240, 233, 56, 56, B, u"B", 26},
-      {240, 151, 56, 56, X, u"X", 26}, {199, 192, 56, 56, Y, u"Y", 26},
-      {80, 32, 136, 44, L, u"L", 20}, {240, 32, 136, 44, R, u"R", 20},
-      {80, 324, 68, 34, Select, u"SELECT", 13}, {240, 324, 68, 34, Start, u"START", 13}}}};
+    {66, 96, 55, 19, 180, 18,
+     {{326, 95, 48, 48, A, u"A", 0}, {291, 130, 48, 48, B, u"B", 0},
+      {291, 60, 48, 48, X, u"X", 0}, {256, 95, 48, 48, Y, u"Y", 0},
+      {58, 18, 96, 30, L, u"L", 0}, {302, 18, 96, 30, R, u"R", 0},
+      {150, 137, 54, 26, Select, u"SELECT", 11}, {210, 137, 54, 26, Start, u"START", 11}}},
+    // Landscape: left panel, then right panel
+    {84, 216, 62, 21, 36, 18,
+     {{308, 226, 52, 52, A, u"A", 0}, {268, 266, 52, 52, B, u"B", 0},
+      {268, 186, 52, 52, X, u"X", 0}, {228, 226, 52, 52, Y, u"Y", 0},
+      {52, 126, 80, 34, L, u"L", 0}, {300, 126, 80, 34, R, u"R", 0},
+      {40, 338, 62, 28, Select, u"SELECT", 12}, {312, 338, 62, 28, Start, u"START", 12}}}};
 const Plan *plan = plans;
 Canvas idle{0, 0}, held{0, 0}, shown{0, 0}, patch{0, 0};
 State current;
 constexpr unsigned Cross = Right | Left | Up | Down;
 
+// Keys are white and translucent: a faint fill, a bright ring and a dark rim,
+// so that they show on bright and dark pictures.
+struct Point {
+    float x, y;
+};
+float cover(float d) { return std::clamp(.5f - d, 0.f, 1.f); }
+// Distances to the edge of a shape in the middle, negative inside
+float box(float x, float y, float w, float h, float r) {
+    const float qx = std::fabs(x) - w + r, qy = std::fabs(y) - h + r;
+    const float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - r;
+}
+float line(float x, float y, Point a, Point b) {
+    const float bx = b.x - a.x, by = b.y - a.y, px = x - a.x, py = y - a.y;
+    const float t = std::clamp((px * bx + py * by) / (bx * bx + by * by), 0.f, 1.f);
+    return std::hypot(px - bx * t, py - by * t);
+}
+// Letters are strokes in a box 18 pixels high. A point at 99 starts a new one.
+constexpr Point Break{99, 99};
+constexpr Point letterA[] = {{-6.5f, 9}, {0, -9}, {6.5f, 9}, Break, {-4, 3.5f}, {4, 3.5f}};
+constexpr Point letterB[] = {{-5, 0}, {1.5f, 0}, {4.5f, -2}, {4.5f, -7}, {1.5f, -9}, {-5, -9},
+                             {-5, 9}, {2, 9}, {5.5f, 6.5f}, {5.5f, 2.5f}, {2, 0}};
+constexpr Point letterX[] = {{-6, -9}, {6, 9}, Break, {6, -9}, {-6, 9}};
+constexpr Point letterY[] = {{-6.5f, -9}, {0, 0}, {6.5f, -9}, Break, {0, 0}, {0, 9}};
+constexpr Point letterL[] = {{-4.5f, -9}, {-4.5f, 9}, {5, 9}};
+constexpr Point letterR[] = {{-5, 9}, {-5, -9}, {1.5f, -9}, {5, -6.5f}, {5, -2.5f}, {1.5f, 0}, {-5, 0},
+                             Break, {0, 0}, {5.5f, 9}};
+template <unsigned N> float strokes(const Point (&p)[N], float x, float y) {
+    float best = 99;
+    for (unsigned i = 0; i + 1 < N; ++i)
+        if (p[i].x != Break.x && p[i + 1].x != Break.x)
+            best = std::min(best, line(x, y, p[i], p[i + 1]));
+    return best - 1.3f;
+}
+float letter(char16_t name, float x, float y) {
+    if (std::max(std::fabs(x), std::fabs(y)) > 14) return 99;
+    switch (name) {
+    case 'A': return strokes(letterA, x, y);
+    case 'B': return strokes(letterB, x, y);
+    case 'X': return strokes(letterX, x, y);
+    case 'Y': return strokes(letterY, x, y);
+    case 'L': return strokes(letterL, x * 1.25f, y * 1.25f) * .8f;
+    default: return strokes(letterR, x * 1.25f, y * 1.25f) * .8f;
+    }
+}
+constexpr ui::Color Ink = 0xffffffff, Shade = 0xff000000;
+void outline(Canvas &c, int x, int y, float edge, bool down) {
+    const auto put = [&](ui::Color color, float a) { c.Blend(x, y, color, unsigned(a * 255 + .5f)); };
+    put(Shade, .28f * cover(std::fabs(edge - .8f) - 1.6f));
+    put(Ink, (down ? .42f : .12f) * cover(edge));
+    put(Ink, (down ? .95f : .7f) * cover(std::fabs(edge + 1) - 1));
+}
+void glyph(Canvas &c, int x, int y, float edge, bool down) {
+    c.Blend(x, y, Shade, unsigned(.35f * 255 * cover(edge - 1.2f)));
+    c.Blend(x, y, Ink, unsigned((down ? 1.f : .88f) * 255 * cover(edge)));
+}
 void key(Canvas &c, const Key &k, bool down) {
-    const float x = k.x - k.w / 2.f, y = k.y - k.h / 2.f;
-    const auto ink = down ? ui::Black : ui::Soft;
-    c.Round(x, y, k.w, k.h, std::min(k.w, k.h) / 2.f, down ? ui::White : ui::Raised);
+    const float w = k.w / 2.f - 1, h = k.h / 2.f - 1;
+    for (int y = k.y - k.h / 2 - 2; y < k.y + k.h / 2 + 2; ++y)
+        for (int x = k.x - k.w / 2 - 2; x < k.x + k.w / 2 + 2; ++x) {
+            const float px = x + .5f - k.x, py = y + .5f - k.y;
+            outline(c, x, y, box(px, py, w, h, h), down);
+            if (!k.size) glyph(c, x, y, letter(*k.label, px, py), down);
+        }
     // Capitals are about 0.7 of the font size
-    c.Centered(k.x, k.y + (k.size * 7 + 10) / 20, k.size, k.label, ink);
+    if (k.size) c.Centered(k.x, k.y + (k.size * 7 + 10) / 20, k.size, k.label, down ? Ink : ui::Gray(225), true);
 }
 void cross(Canvas &c, bool down) {
-    const float x = plan->crossX, y = plan->crossY, a = plan->arm, t = plan->half;
-    const auto base = down ? ui::White : ui::Raised;
-    c.Round(x - a, y - t, a * 2, t * 2, 7, base);
-    c.Round(x - t, y - a, t * 2, a * 2, 7, base);
-    const auto ink = down ? ui::Black : ui::Quiet;
-    const float tip = a - 10, back = tip - 5;
-    for (int s : {-1, 1}) {
-        c.Line(x + s * tip, y, x + s * back, y - 5, 2, ink);
-        c.Line(x + s * tip, y, x + s * back, y + 5, 2, ink);
-        c.Line(x, y + s * tip, x - 5, y + s * back, 2, ink);
-        c.Line(x, y + s * tip, x + 5, y + s * back, 2, ink);
-    }
+    const float a = plan->arm, t = plan->half;
+    for (int y = plan->crossY - plan->arm - 2; y < plan->crossY + plan->arm + 2; ++y)
+        for (int x = plan->crossX - plan->arm - 2; x < plan->crossX + plan->arm + 2; ++x) {
+            const float px = x + .5f - plan->crossX, py = y + .5f - plan->crossY;
+            const float edge = std::min(box(px, py, a - 1, t - 1, 9), box(px, py, t - 1, a - 1, 9));
+            outline(c, x, y, edge, down);
+            // A triangle on each arm
+            const float along = std::max(std::fabs(px), std::fabs(py)), across = std::min(std::fabs(px), std::fabs(py));
+            const float tip = a - 10;
+            glyph(c, x, y, std::max(tip - 8 - along, (along - tip) * .707f + across * .707f), down);
+        }
 }
 struct Box {
     int l = 4096, t = 4096, r = 0, b = 0;
@@ -92,7 +152,7 @@ void Build(bool landscape) {
     plan = &plans[landscape];
     const auto size = layout::PadSize(landscape);
     for (auto [canvas, down] : {std::pair{&idle, false}, std::pair{&held, true}}) {
-        *canvas = Canvas(size.x, size.y);
+        *canvas = Canvas(size.x, size.y, 0);
         cross(*canvas, down);
         for (const auto &k : plan->keys) key(*canvas, k, down);
     }
@@ -105,8 +165,8 @@ Patch Update(const State &state, bool all) {
     Box box;
     for (const auto &k : plan->keys)
         if (changed & k.button)
-            copy(state.buttons & k.button ? held : idle, box, k.x - k.w / 2 - 1, k.y - k.h / 2 - 1,
-                 k.w + 2, k.h + 2, std::min(k.w, k.h) / 2 + 1);
+            copy(state.buttons & k.button ? held : idle, box, k.x - k.w / 2 - 2, k.y - k.h / 2 - 2,
+                 k.w + 4, k.h + 4, std::min(k.w, k.h) / 2 + 2);
     // An arm lights up from the hub outwards, and diagonals light two.
     const struct {
         unsigned button;
@@ -114,7 +174,7 @@ Patch Update(const State &state, bool all) {
     } arms[] = {{Right, 1, 0}, {Left, -1, 0}, {Up, 0, -1}, {Down, 0, 1}};
     for (const auto &a : arms) {
         if (!(changed & a.button)) continue;
-        const int reach = plan->arm - plan->half + 1, wide = plan->half * 2;
+        const int reach = plan->arm - plan->half + 2, wide = plan->half * 2;
         const int x = plan->crossX + (a.x > 0 ? plan->half : a.x < 0 ? -plan->half - reach : -plan->half);
         const int y = plan->crossY + (a.y > 0 ? plan->half : a.y < 0 ? -plan->half - reach : -plan->half);
         copy(state.buttons & a.button ? held : idle, box, x, y, a.x ? reach : wide,
@@ -139,6 +199,14 @@ Patch Update(const State &state, bool all) {
     auto *out = patch.pixels.data();
     for (int y = box.t; y < box.b; ++y) out = std::copy(shown.Row(y) + box.l, shown.Row(y) + box.r, out);
     return {box.l, box.t, box.r - box.l, box.b - box.t, patch.pixels.data()};
+}
+
+bool Owns(int x, int y) {
+    const int dx = std::abs(x - plan->crossX), dy = std::abs(y - plan->crossY);
+    if (std::max(dx, dy) <= plan->arm + 6 && std::min(dx, dy) <= plan->half + 16) return true;
+    for (const auto &k : plan->keys)
+        if (std::abs(x - k.x) <= k.w / 2 + 5 && std::abs(y - k.y) <= k.h / 2 + 5) return true;
+    return false;
 }
 
 unsigned Hit(int x, int y) {

@@ -88,7 +88,7 @@ bool Display::Init() {
                     "t=n+clamp((t-n)*scale,-.5,.5);"
                     "gl_FragColor=vec4(texture2D(image,t/vec2(256.,192.)).rgb*gain,1.);}");
     plain = link(vs, "precision mediump float;varying vec2 uv;uniform sampler2D image;uniform float gain;"
-                     "void main(){gl_FragColor=vec4(texture2D(image,uv).rgb*gain,1.);}");
+                     "void main(){vec4 t=texture2D(image,uv);gl_FragColor=vec4(t.rgb*gain,t.a);}");
     glDeleteShader(vs);
     if (!game || !plain)
         return false;
@@ -242,11 +242,21 @@ bool Display::Poll(Input &input) {
             const auto stylus = layout::Screen(true, landscape, swapped);
             const auto key = layout::OnPad(x, y, landscape);
             if (down) {
-                f = {key.x >= 0 ? Contact::Keys
-                     : y >= stylus.y && x >= stylus.x - 16 && x < stylus.x + stylus.w + 16
-                         ? Contact::Stylus
-                     : layout::Screen(false, landscape, swapped).Contains(x, y) ? Contact::Upper
-                                                                               : Contact::Ignored};
+                const auto upper = layout::Screen(false, landscape, swapped);
+                if (landscape) {
+                    // A tap on the small screen swaps both. Beside the large
+                    // one everything belongs to the keys.
+                    const auto &small = swapped ? upper : stylus, &large = swapped ? stylus : upper;
+                    f = {small.Contains(x, y)                                            ? Contact::Upper
+                         : key.x >= 0 && (!large.Contains(x, y) || pad::Owns(key.x, key.y)) ? Contact::Keys
+                         : swapped                                                       ? Contact::Stylus
+                                                                                         : Contact::Ignored};
+                } else
+                    f = {key.x >= 0 ? Contact::Keys
+                         : y >= stylus.y && x >= stylus.x - 16 && x < stylus.x + stylus.w + 16
+                             ? Contact::Stylus
+                         : upper.Contains(x, y) ? Contact::Upper
+                                                : Contact::Ignored};
                 f.x = x;
                 f.y = y;
             }
@@ -300,7 +310,7 @@ void Display::Prepare() {
 void Display::Screens(float gain) {
     glUseProgram(game);
     glUniform1f(gameGain, gain * 255.f / 63.f);
-    for (int i = 0; i < 2; ++i) {
+    for (int i : {int(swapped), int(!swapped)}) { // the large one first
         const auto r = layout::Screen(i, landscape, swapped);
         glUniform2f(scale, r.w / 256.f, r.h / 192.f);
         glBindTexture(GL_TEXTURE_2D, screens[i]);
@@ -371,8 +381,11 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
     glUniform1f(plainGain, 1);
     const auto size = layout::PadSize(landscape);
     if (landscape) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         Quad(0, 0, layout::Strip, size.y, 0, .5f);
         Quad(layout::Height - layout::Strip, 0, layout::Strip, size.y, .5f, 1);
+        glDisable(GL_BLEND);
     } else
         Quad(0, layout::PadY, size.x, size.y);
     raster::EndTimer();

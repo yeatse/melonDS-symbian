@@ -36,5 +36,7 @@ void Build(bool landscape);
 // all changes, or the whole pad.
 Patch Update(const State &state, bool all);
 unsigned Hit(int x, int y);
+// Whether a finger that lands here means a key and not the picture below it
+bool Owns(int x, int y);
 void Meter(ui::Canvas &canvas, int cx, int cy, int volume);
 } // namespace belle::pad

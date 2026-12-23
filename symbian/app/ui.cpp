@@ -99,7 +99,8 @@ void Canvas::Blend(int x, int y, Color c, unsigned a) {
     auto mix = [&](unsigned mask) {
         return (((c & mask) * a + (dst & mask) * (256 - a)) >> 8) & mask;
     };
-    dst = a >= 256 ? c : 0xff000000 | mix(0xff) | mix(0xff00) | mix(0xff0000);
+    const unsigned alpha = ((c >> 24) * a + (dst >> 24) * (256 - a)) >> 8;
+    dst = a >= 256 ? c : alpha << 24 | mix(0xff) | mix(0xff00) | mix(0xff0000);
 }
 void Canvas::Fill(int x, int y, int width, int height, Color c) {
     const int l = std::max(0, x), r = std::min(w, x + width);

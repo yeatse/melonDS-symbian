@@ -22,13 +22,14 @@ constexpr Point Size(bool landscape) {
     return landscape ? Point{Height, Width} : Point{Width, Height};
 }
 // One screen is large and the other small. Portrait keeps 154 rows below them
-// for the keys, landscape a strip of 160 columns on each side.
+// for the keys. In landscape the large one fills the height in the middle, the
+// other is a picture in the top right corner, and the keys lie over both.
 constexpr Rect Screen(bool lower, bool landscape, bool swapped) {
     const bool large = lower == swapped;
-    if (landscape) return large ? Rect{160, lower ? 120 : 0, 320, 240} : Rect{240, lower ? 240 : 0, 160, 120};
+    if (landscape) return large ? Rect{80, 0, 480, 360} : Rect{504, 6, 128, 96};
     return large ? Rect{0, lower ? 216 : 0, 360, 270} : Rect{36, lower ? 270 : 0, 288, 216};
 }
-constexpr int PadY = 486, Strip = 160;
+constexpr int PadY = 486, Strip = 176;
 // The pad is one picture. In landscape its halves go to the two sides.
 constexpr Point PadSize(bool landscape) {
     return landscape ? Point{Strip * 2, Width} : Point{Width, Height - PadY};

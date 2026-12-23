@@ -29,12 +29,15 @@ of the cartridge. Nothing is downloaded.
 ## Playing
 
 In portrait the upper screen fills the width (360×270). The touch screen below
-it has 288×216 pixels, and the last 154 rows are keys. In landscape the screens
-(320×240 and 160×120) are stacked in the middle with the keys on both sides,
-and the top of the phone points left. The menu switches between the two; the
-picture does not follow the sensor.
+it has 288×216 pixels, and the last 154 rows are keys. In landscape one screen
+fills the height in the middle (480×360), the other is a small picture in the
+top right corner, and the translucent keys lie over both. The top of the phone
+points left. The menu switches between the two; the picture does not follow the
+sensor.
 
-- Tap the upper screen to swap the sizes of the screens. Each game remembers it.
+- Tap the upper screen, or the small one in landscape, to swap the sizes of the
+  screens. Each game remembers it. In landscape the touch screen only takes the
+  stylus while it is the large one.
 - Where a finger lands decides whether it is the stylus or a key, so a stroke
   that leaves the touch screen does not press anything.
 - The gap between two of A, B, X and Y presses both. The direction pad has diagonals.

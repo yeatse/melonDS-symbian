@@ -6,7 +6,9 @@
 class RFs;
 
 namespace belle::ui {
-using Color = std::uint32_t; // bytes in memory are R, G, B, A
+// Bytes in memory are R, G, B, A. On a canvas that is not opaque the color is
+// already multiplied by its alpha.
+using Color = std::uint32_t;
 using String = std::u16string;
 constexpr Color Gray(unsigned v) { return 0xff000000 | v * 0x010101; }
 // Black is the bezel of the phone. Game icons bring the only colors, apart
@@ -20,7 +22,7 @@ void Close();
 struct Canvas {
     std::vector<Color> pixels;
     int w, h;
-    Canvas(int width, int height) : pixels(width * height, Black), w(width), h(height) {}
+    Canvas(int width, int height, Color fill = Black) : pixels(width * height, fill), w(width), h(height) {}
     Color *Row(int y) { return pixels.data() + y * w; }
     void Clear(Color c = Black);
     void Blend(int x, int y, Color c, unsigned alpha);
