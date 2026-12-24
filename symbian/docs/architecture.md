@@ -123,8 +123,9 @@ windows, mosaic and extended palettes. `Mixer::Compose` draws from back to
 front. The alpha of the target tells whether a pixel is a second target for
 blending, so blending and brightness run in hardware. Layers under an opaque
 one are left out, and an unchanged screen is reused. An `Area`
-(one bit per tile) limits object passes to what the objects cover. If only
-objects changed, only the tiles where they were and are now are composed again.
+(one bit per tile) limits object passes to what the objects cover. A picture is
+always composed whole: keeping a part of the old one, with scissored clears,
+seems to cost the phone 80 ms.
 
 Objects are decoded once into pictures of palette indices (`objects.h`), which
 stay until their tiles change. The CPU cuts rotated objects to their outline, so
@@ -134,7 +135,8 @@ games with 3D on both screens change the windows in every other frame.
 Memory of layers and objects that are off is not looked at. A game with 3D on
 both screens moves the same banks in turn, and would upload everything again in
 each frame. `VRAMTaken` tells a set of changes that another one has taken over
-the changes of a bank in between.
+the changes of a bank in between, and `VRAMZero_*` the rows that nothing is mapped
+to, which need no copy and no compare as long as that lasts.
 
 Sprite mosaic, BG modes 6 and 7, and direct display of memory are composed line
 by line on the CPU, as upstream does.
@@ -173,6 +175,10 @@ message; `watch.cpp` writes the size and the calls to `log.txt`.
   changing its pitch. **Never tie the pitch to the frame rate.** At full speed it
   only resamples by up to 0.4% against clock drift.
 - The driver gets about 20 ms at a time, more after a gap.
+
+- The phone plays nothing while it records, and some games sample the microphone
+  all the time, so it opens only while the camera key is held. `Display::Capture`
+  takes that key from the system (`SwEvent`) while the program is in front.
 
 ## Storage
 

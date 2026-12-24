@@ -16,6 +16,7 @@ struct Input {
     int x = -1, y = -1;
     bool menu = false; // the menu key was pressed
     bool swap = false; // the small screen was tapped, in landscape
+    bool record = false; // the camera key is held
     // Library and menu: the first finger in window coordinates. A quick tap
     // may begin and end in the same poll.
     struct {
@@ -36,6 +37,9 @@ class Display {
   public:
     bool Init();
     bool Poll(Input &input);
+    // Takes the camera key from the system. Only while in front, as a captured
+    // key also arrives in the background.
+    void Capture(bool on);
     bool Draw(void *top, void *bottom, const Input &input, int fps);
     void ResetInput();
     void Turn(bool toLandscape);
@@ -59,7 +63,8 @@ class Display {
     };
     std::array<Contact, 10> fingers{};
     int first = -1; // the finger that pages follow
-    unsigned keys = 0;
+    unsigned keys = 0, camera = 0; // camera: a bit for halfway and for fully pressed
+    bool captured = false;
     std::unique_ptr<display::WindowSurface> window;
     std::unique_ptr<display::GlesWindowContext> context;
     // Both screens, then the pad twice: a key changes the picture that is not

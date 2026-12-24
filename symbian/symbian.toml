@@ -3,7 +3,7 @@ name = "melonds"
 kind = "e32-import"
 cmake_preset = "symbian-pic"
 uid3 = 0xe23d5408
-capabilities = ["UserEnvironment"]
+capabilities = ["SwEvent", "UserEnvironment"]
 
 [package]
 uid = 0xe23d5408

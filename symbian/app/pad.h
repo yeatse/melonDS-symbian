@@ -23,7 +23,7 @@ enum Button : unsigned {
 struct State {
     unsigned buttons = 0;
     int rate = -1; // frames per second, -1 hides them
-    bool mic = false;
+    enum Mic { NoMic, MicOff, MicOn } mic = NoMic;
     int volume = -1; // 0 to 10 for a moment after a change
     bool operator==(const State &) const = default;
 };

@@ -7,7 +7,9 @@
    drives appear in one list. File names do not matter.
 2. Install `melonds.sisx` on any drive. The package is not signed, so the phone
    has to accept unsigned packages. Its UID is `0xE23D5408`, and it asks for the
-   `UserEnvironment` capability because of the microphone.
+   `UserEnvironment` capability because of the microphone and for `SwEvent` to
+   use the camera key. Only a phone that also accepts system capabilities in
+   unsigned packages installs it.
 3. Open melonDS.
 
 The library puts the games you saved last at the top and rescans the folders
@@ -44,8 +46,9 @@ sensor.
 - The call key opens the menu: continue, turn the picture, show the frame rate,
   back to the library. A tap outside the menu continues as well.
 - The volume keys set the volume of the game in 10 steps.
-- The microphone records only while a game reads it. An orange dot above the
-  keys shows when it does.
+- Hold the camera key, halfway is enough, to speak or blow into the microphone. A
+  dot above the keys shows that a game listens, in orange while it records. The
+  phone plays no sound in that time.
 
 | Phone key | DS |
 | --- | --- |
@@ -56,6 +59,7 @@ sensor.
 | 0 | START |
 | \* or # | SELECT |
 | Call key, soft keys | Menu |
+| Camera key | Microphone |
 
 ### Saves
 

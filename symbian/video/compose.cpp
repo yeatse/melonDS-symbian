@@ -97,6 +97,8 @@ void main(){
 
 // A part of the screen: for each eight lines a bit for eight pixels, the left
 // ones first. A full-screen pass costs the GPU of the phone about a millisecond.
+// It limits the objects that are drawn, but a picture is always composed whole:
+// the GPU takes 80 ms for a frame that keeps a part of the last one.
 struct Area {
     static constexpr int Rows = 24;
     u32 rows[Rows]{};
@@ -126,27 +128,22 @@ struct Area {
         for (int i = 0; i < Rows; ++i)
             rows[i] |= a.rows[i];
     }
-    void Cut(const Area &a) {
-        for (int i = 0; i < Rows; ++i)
-            rows[i] &= a.rows[i];
-    }
 };
-// The same as rectangles that do not overlap, within a range of lines. A loose
-// shape has one rectangle side by side, and few of them.
+// The same as rectangles that do not overlap, within a range of lines
 struct Shape {
     struct Rect {
         int x, y, w, h;
     } rects[Area::Rows * 16];
     unsigned count = 0;
     float points[Area::Rows * 16 * 12];
-    Shape(const Area &a, int from, int to, bool loose) {
+    Shape(const Area &a, int from, int to) {
         for (int i = from / 8; i * 8 < to; ++i) {
             const int top = std::max(i * 8, from), h = std::min(i * 8 + 8, to) - top;
             for (u32 bits = a.rows[i]; bits;) {
-                const int l = __builtin_ctz(bits), gap = loose ? 0 : ~(bits >> l) ? __builtin_ctz(~(bits >> l)) : 32;
-                const int r = loose ? 32 - __builtin_clz(bits) : std::min(32, l + gap);
+                const int l = __builtin_ctz(bits), gap = ~(bits >> l) ? __builtin_ctz(~(bits >> l)) : 32;
+                const int r = std::min(32, l + gap);
                 bits = r == 32 ? 0 : bits & ~0u << r;
-                Add({l * 8, top, (r - l) * 8, h}, loose);
+                Add({l * 8, top, (r - l) * 8, h});
             }
         }
         float *p = points;
@@ -156,25 +153,16 @@ struct Shape {
                 *p++ = (rects[i].y + (corner >> 1) * rects[i].h) / 96.f - 1;
             }
     }
-    void Add(const Rect &n, bool loose) {
-        // Longer rather than one more, for a loose shape at the cost of some pixels
+    void Add(const Rect &n) {
+        // Longer rather than one more
         for (unsigned i = count; i && rects[i - 1].y + rects[i - 1].h >= n.y; --i) {
             Rect &b = rects[i - 1];
-            if (b.y + b.h != n.y)
-                continue;
-            const int x = std::min(b.x, n.x), w = std::max(b.x + b.w, n.x + n.w) - x;
-            if (loose ? w * (b.h + n.h) - b.w * b.h - n.w * n.h <= 1024 : b.x == n.x && b.w == n.w) {
-                b = {x, b.y, w, b.h + n.h};
+            if (b.y + b.h == n.y && b.x == n.x && b.w == n.w) {
+                b.h += n.h;
                 return;
             }
         }
         rects[count++] = n;
-    }
-    Area Covered() const {
-        Area a;
-        for (unsigned i = 0; i < count; ++i)
-            a.Add(rects[i].x, rects[i].y, rects[i].w, rects[i].h);
-        return a;
     }
     void Bind() const { glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, points); }
     void Draw() const {
@@ -1049,9 +1037,8 @@ struct Mixer {
         }
         return false;
     }
-    // Composes the rows of a batch in the texture of the engine. The pixels
-    // outside of the area keep their colors.
-    void Compose(unsigned engine, const Area &wanted) {
+    // Composes the rows of a batch in the texture of the engine.
+    void Compose(unsigned engine) {
         auto &s = side[engine];
         const auto &q = s.reg;
         const bool window = q.disp & 0xe000, scene = !engine && (q.enable & 1) && (q.disp & 8);
@@ -1059,25 +1046,30 @@ struct Mixer {
         glViewport(0, 0, 256, 192);
         glDisable(GL_DITHER);
         glDisable(GL_BLEND);
-        const Shape shape(wanted, s.from, s.to, true);
-        // Nothing may be drawn twice or left out where the rectangles are larger.
-        const Area area = shape.Covered();
+        Area area;
+        area.Fill();
+        const Shape shape(area, s.from, s.to);
         const unsigned tint = q.brightness >> 14, level = std::min(16, int(q.brightness & 31));
         const unsigned mode = q.blend >> 6 & 3, firsts = q.blend & 63, seconds = q.blend >> 8 & 63;
         const float eva = q.eva / 16.f, evb = q.evb / 16.f, evy = q.evy / 16.f;
         auto clear = [&](u32 color, bool second) {
-            glClearColor((color & 63) / 255.f, (color >> 8 & 63) / 255.f, (color >> 16 & 63) / 255.f, second);
-            for (unsigned i = 0; i < shape.count; ++i) {
-                const auto &r = shape.rects[i];
-                const bool part = r.w * r.h < 256 * 192;
-                if (part) {
-                    glEnable(GL_SCISSOR_TEST);
-                    glScissor(r.x, r.y, r.w, r.h);
-                }
+            const float r = (color & 63) / 255.f, g = (color >> 8 & 63) / 255.f, b = (color >> 16 & 63) / 255.f;
+            // The first batch of a frame clears everything, as the others follow.
+            if (!s.from) {
+                glClearColor(r, g, b, second);
                 glClear(GL_COLOR_BUFFER_BIT);
-                if (part)
-                    glDisable(GL_SCISSOR_TEST);
+                return;
             }
+            const auto &flat = programs[layers::Flat][0];
+            glUseProgram(flat.name);
+            glUniform4f(flat.tone, 0, 1, second, 0);
+            glUniform4f(flat.part, 1, 0, 0, 0);
+            glEnable(GL_BLEND);
+            glBlendColor(r, g, b, 0);
+            glBlendFuncSeparate(GL_CONSTANT_COLOR, GL_ZERO, GL_ONE, GL_ZERO);
+            shape.Bind();
+            shape.Draw();
+            glDisable(GL_BLEND);
         };
         if ((tint == 1 || tint == 2) && level == 16)
             return clear(tint == 1 ? 0x3f3f3f : 0, false);
@@ -1277,9 +1269,7 @@ struct Mixer {
                      mosaic ? 1 + (q.mosaicSize >> 4) : 1);
             }
             if (q.picture[4] && s.pictures.priority == priority) {
-                Area seen = area;
-                seen.Cut(s.pictures.area);
-                if (const Shape objects(seen, s.from, s.to, false); objects.count) {
+                if (const Shape objects(s.pictures.area, s.from, s.to); objects.count) {
                     now = &objects;
                     now->Bind();
                     showCapture(q.picture[4] - 1);
@@ -1291,10 +1281,7 @@ struct Mixer {
             for (int kind = 0; kind < 2; ++kind) {
                 if (!((kind ? semi : solid) >> priority & 1))
                     continue;
-                Area seen = area;
-                if (s.gpuObj)
-                    seen.Cut(s.covers[kind][priority]);
-                const Shape objects(seen, s.from, s.to, false);
+                const Shape objects(s.gpuObj ? s.covers[kind][priority] : area, s.from, s.to);
                 if (!objects.count)
                     continue;
                 now = &objects;
@@ -1336,13 +1323,8 @@ struct Mixer {
         // and there is no per-line CPU mask or sprite payload.
         const u32 revision = scene ? raster::Revision() : 0;
         const bool complete = s.from == 0 && s.to == 192 && (!sprites || s.gpuObj);
-        Area area;
-        const bool same = complete && s.reusable && revision == s.sceneRevision && EqualWords(q, s.retained);
-        if (same && sprites)
-            area = s.touched;
-        else if (!same)
-            area.Fill();
-        if (area.Empty()) {
+        if (complete && s.reusable && revision == s.sceneRevision && EqualWords(q, s.retained) &&
+            (!sprites || s.touched.Empty())) {
             ++profile::sample.reusedBatches;
             profile::sample.reusedRows += 192;
             profile::sample.lines2D += 192;
@@ -1358,7 +1340,7 @@ struct Mixer {
         if (sprites && !s.gpuObj)
             profile::sample.auxBytes += 1024 * (s.to - s.from);
         guard::Use use(guard::Mixer);
-        Compose(engine, area);
+        Compose(engine);
         ++profile::sample.batches;
         profile::sample.lines2D += s.to - s.from;
         s.from = s.to;
@@ -1668,7 +1650,7 @@ struct Mixer {
             mirrored = true;
     }
 
-    bool Sprites(unsigned e, int first, int last) {
+    bool Sprites(unsigned e, bool moved, const u32 *rows) {
         auto &s = side[e];
         auto &q = e ? gpu.GPU2D_B : gpu.GPU2D_A;
         const u32 d = q.DispCnt;
@@ -1700,10 +1682,10 @@ struct Mixer {
             update = !EqualPixels(oam, s.oam, 256);
         gpu.OAMDirty &= ~mask;
         if (!update && !s.supported) {
-            s.objTiles &= first < 0;
+            s.objTiles &= !moved;
             return false;
         }
-        if (!update && first < 0 && s.objTiles)
+        if (!update && !moved && s.objTiles)
             return show(true);
         const u32 clock = s.images.Clock();
         const int height = e ? 256 : 512;
@@ -1712,14 +1694,14 @@ struct Mixer {
         for (unsigned i = 0; i < pages; ++i)
             mapped |= map[i];
         const bool captured = (mapped & captures.held) || s.pictures.bank >= 0;
-        if (!s.objTiles) {
-            first = 0;
-            last = height - 1;
-        }
         // Without the rows of captures, see PrepareSprites()
-        for (int row = first; first >= 0 && row <= last; ++row)
-            if (!(map[row / 32] & captures.held) || (row & 255) >= int(Captures::Rows))
-                s.images.Update(row, data);
+        for (int page = 0; page < height / 32; ++page) {
+            u32 left = !s.objTiles ? ~0u : moved ? rows[page] : 0;
+            if ((map[page] & captures.held) && (page & 7) < int(Captures::Rows) / 32)
+                left = 0;
+            for (; left; left &= left - 1)
+                s.images.Update(32 * page + __builtin_ctz(left), data);
+        }
         const bool changed = s.images.Changed();
         s.objTiles = true;
         // Games write the same tiles again in each frame.
@@ -1983,6 +1965,37 @@ void MeasureObjects() {
         times[bitmap] = profile::Clock() - t;
     }
     guard::Log("GL us: 8 passes with 25 objects %u, as bitmaps %u, error %x", times[0], times[1], glGetError());
+    // What it costs to keep a part of a picture. The other target in between
+    // ends each pass.
+    GLuint other[2];
+    glGenTextures(1, &other[0]);
+    glGenFramebuffers(1, &other[1]);
+    InitTexture(other[0], 256, 192);
+    gpu_stats::Bind(other[1]);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, other[0], 0);
+    u32 clears[3];
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        const unsigned parts = kind == 2 ? 12 : 1;
+        glFinish();
+        const u32 t = profile::Clock();
+        for (int i = 0; i < 8; ++i) {
+            gpu_stats::Bind(fbo);
+            if (kind)
+                glEnable(GL_SCISSOR_TEST);
+            for (unsigned k = 0; k < parts; ++k) {
+                glScissor(8 * k, 16 * k, 128, 16);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+            glDisable(GL_SCISSOR_TEST);
+            gpu_stats::Bind(other[1]);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        glFinish();
+        clears[kind] = profile::Clock() - t;
+    }
+    guard::Log("GL us: 8 clears %u, of a part %u, of 12 parts %u", clears[0], clears[1], clears[2]);
+    glDeleteFramebuffers(1, &other[1]);
+    glDeleteTextures(1, &other[0]);
     gpu_stats::Bind(0);
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &image);
@@ -2061,8 +2074,8 @@ void PrepareSprites(unsigned e) {
     if (mix && mix->captures.held)
         mix->PrepareSprites(e);
 }
-bool Sprites(unsigned e, int first, int last) {
-    return mix && mix->Sprites(e, first, last);
+bool Sprites(unsigned e, bool changed, const u32 *rows) {
+    return mix && mix->Sprites(e, changed, rows);
 }
 const u16 *SpriteState(unsigned e, unsigned &disp) {
     if (!mix || !mix->side[e].gpuObj)

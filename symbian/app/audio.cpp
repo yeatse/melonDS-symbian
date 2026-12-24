@@ -58,7 +58,7 @@ namespace {
 constexpr unsigned Capacity = 16384; // about a second at 16 kHz
 std::int16_t ring[Capacity];
 std::atomic<unsigned> head{0}, tail{0}, rate{0}, block{0};
-std::atomic<bool> allowed{false}, wanted{false}, live{false};
+std::atomic<bool> allowed{false}, wanted{false}, live{false}, recent{false};
 std::atomic<int> error{0};
 unsigned fraction = 0;
 bool filled = false;
@@ -68,7 +68,7 @@ void Allow(bool on) { allowed.store(on, std::memory_order_relaxed); }
 void Want(bool on) { wanted.store(on, std::memory_order_relaxed); }
 State Status() {
     return {int(rate.load(std::memory_order_relaxed)), error.load(std::memory_order_relaxed),
-            live.load(std::memory_order_relaxed)};
+            live.load(std::memory_order_relaxed), recent.load(std::memory_order_relaxed)};
 }
 
 int Read(std::int16_t* out, int count) {
@@ -123,12 +123,13 @@ struct Recorder final : MDevSoundObserver {
     }
     // Ten times a second. A game may sample in bursts, so close late.
     void Check() {
-        const bool want = allowed.load() && wanted.load();
-        idle = want ? 0 : idle + 1;
+        idle = wanted.load() ? 0 : idle + 1;
+        const bool lately = idle <= 20, want = allowed.load() && !idle;
+        recent.store(lately, std::memory_order_relaxed);
         if (failed) Close();
         if (!want) {
             failed = false;
-            if (device && (idle > 20 || !allowed.load())) Close();
+            if (device && (!lately || !allowed.load())) Close();
         } else if (!device && !failed) {
             TRAPD(err, device = CMMFDevSound::NewL();
                   device->InitializeL(*this, TFourCC(KMMFFourCCCodePCM16), EMMFStateRecording));

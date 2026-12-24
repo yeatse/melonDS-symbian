@@ -215,7 +215,7 @@ TInt run(RFs &fs, Display &display, const TDesC &path, bool &again) {
     display.Turn(!replay && settings.landscape);
     mic::Allow(false);
     mic::Want(false);
-    bool microphone = false;
+    bool microphone = false, wanted = false;
     Choice choice = Choice::Exit;
     u32 frame = ds->NumFrames, lastFrame = frame, dirtyFrames = 0;
     Report report;
@@ -297,7 +297,7 @@ TInt run(RFs &fs, Display &display, const TDesC &path, bool &again) {
             return KErrEof;
         s16 pcm[2048];
         audio.Mute(replay);
-        mic::Allow(!replay);
+        mic::Allow(!replay && input.record);
         {
             profile::Timer timer(profile::sample.pcm);
             audio.Push(pcm, ds->SPU.ReadOutput(pcm, 1024));
@@ -340,9 +340,10 @@ TInt run(RFs &fs, Display &display, const TDesC &path, bool &again) {
                 guard::Log("sound buffer=%u waiting=%u ms given=%u played=%u dry=%u", delay.request,
                            delay.waiting, delay.given, delay.played, delay.dry);
             }
-            if (const auto state = mic::Status(); state.live != microphone || (state.error && frame % 1200 < 120)) {
+            if (const auto state = mic::Status(); state.live != microphone || state.wanted != wanted || (state.error && frame % 1200 < 120)) {
                 microphone = state.live;
-                guard::Log("microphone live=%d rate=%d error=%d", state.live, state.rate, state.error);
+                wanted = state.wanted;
+                guard::Log("microphone wanted=%d live=%d rate=%d error=%d", state.wanted, state.live, state.rate, state.error);
             }
             lastFrame = frame;
             last = t;
@@ -374,6 +375,7 @@ int main() {
         return err;
     belle::paths::Open(fs);
     belle::guard::Open();
+    display.Capture(true);
     belle::watch::Thread("main", RThread().Id(), true);
     belle::watch::Allocations();
     // One large arena, see the address budget in CMakeLists.txt

@@ -14,7 +14,8 @@ void Prove(); // tries the shaders on a new phone, see guard.h
 void Begin();
 // Call it before the changes of object tiles are taken over.
 void PrepareSprites(unsigned engine);
-bool Sprites(unsigned engine, int dirtyFirst, int dirtyLast);
+// Whether memory or its mapping changed, and the rows whose copy did
+bool Sprites(unsigned engine, bool changed, const melonDS::u32 *rows);
 const melonDS::u16 *SpriteState(unsigned engine, unsigned &disp);
 bool Line(unsigned engine, unsigned line, const melonDS::u32 *sprites, const melonDS::u8 *window);
 // Appends a line without any new state to the batches of both engines.

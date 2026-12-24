@@ -190,7 +190,9 @@ Patch Update(const State &state, bool all, const Patch &more) {
             std::snprintf(text, sizeof(text), "%d", state.rate);
             shown.Centered(plan->infoX, plan->infoY + 5, 14, ui::Ascii(text), ui::Quiet);
         }
-        if (state.mic) shown.Round(plan->infoX + 42, plan->infoY - 3.5f, 7, 7, 3.5f, ui::Live);
+        if (state.mic)
+            shown.Round(plan->infoX + 42, plan->infoY - 3.5f, 7, 7, 3.5f,
+                        state.mic == State::MicOn ? ui::Live : ui::Soft);
     }
     current = state;
     if (all) return {0, 0, shown.w, shown.h, shown.pixels.data()};

@@ -767,6 +767,10 @@ public:
     VRAMTrackingSet<512*1024, 128*1024> VRAMDirty_Texture {};
     VRAMTrackingSet<128*1024, 16*1024> VRAMDirty_TexPal {};
 
+    // Rows of the copies below that are zero because nothing is mapped there
+    u64 VRAMZero_ABG[16] {}, VRAMZero_BBG[4] {}, VRAMZero_AOBJ[8] {}, VRAMZero_BOBJ[4] {};
+    u64 VRAMZero_Texture[16] {}, VRAMZero_TexPal[4] {};
+
     alignas(u64) u8 VRAMFlat_ABG[512*1024] {};
     alignas(u64) u8 VRAMFlat_BBG[128*1024] {};
     alignas(u64) u8 VRAMFlat_AOBJ[256*1024] {};
@@ -835,7 +839,7 @@ private:
     }
 
     template <u32 MappingGranularity, u32 Size>
-    constexpr bool CopyLinearVRAM(u8* flat, const u32* mappings, NonStupidBitField<Size>& dirty, u64 (GPU::* const slowAccess)(u32) const noexcept) noexcept
+    constexpr bool CopyLinearVRAM(u8* flat, const u32* mappings, NonStupidBitField<Size>& dirty, u64 (GPU::* const slowAccess)(u32) const noexcept, u64* zero = nullptr) noexcept
     {
         const u32 VRAMBitsPerMapping = MappingGranularity / VRAMDirtyGranularity;
 
@@ -846,6 +850,23 @@ private:
         {
             u32 offset = *it * VRAMDirtyGranularity;
             u8* dst = flat + offset;
+            if (zero)
+            {
+                // Games that show a picture on each screen in turn also unmap
+                // the banks in turn. Rows that stay zero did not change.
+                u64& known = zero[*it >> 6];
+                const u64 bit = 1ULL << (*it & 63);
+                if (mappings[*it / VRAMBitsPerMapping])
+                    known &= ~bit;
+                else if (known & bit)
+                {
+                    dirty.Data[*it >> 6] &= ~bit;
+                    it++;
+                    continue;
+                }
+                else
+                    known |= bit;
+            }
             u8* fastAccess = GetUniqueBankPtr(mappings[*it / VRAMBitsPerMapping], offset);
             if (fastAccess)
             {

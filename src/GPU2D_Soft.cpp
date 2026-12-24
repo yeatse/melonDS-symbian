@@ -1112,7 +1112,7 @@ void SoftRenderer2D::DrawSprites(u32 line)
     if (!dirty)
     {
         // Still latch OAM and OBJ control one line ahead.
-        if (belle::compose::Sprites(GPU2D.Num, -1, -1)) return;
+        if (belle::compose::Sprites(GPU2D.Num, false, nullptr)) return;
         DrawObjectRow(line, (const u16*)&GPU.OAM[GPU2D.Num ? 0x400 : 0], GPU2D.DispCnt, GPU2D.OBJEnable);
         return;
     }
@@ -1126,7 +1126,7 @@ void SoftRenderer2D::DrawSprites(u32 line)
         belle::compose::DropHeld(GPU.VRAMMap_AOBJ, local.Data, 16);
         GPU.MakeVRAMFlat_AOBJCoherent(local);
         const bool changed = objDirty;
-        if (belle::compose::Sprites(0, changed ? objDirty.Min() : -1, changed ? objDirty.Max() : -1))
+        if (belle::compose::Sprites(0, changed, reinterpret_cast<const u32*>(local.Data)))
             return;
 #else
         GPU.MakeVRAMFlat_AOBJCoherent(objDirty);
@@ -1140,7 +1140,7 @@ void SoftRenderer2D::DrawSprites(u32 line)
         belle::compose::DropHeld(GPU.VRAMMap_BOBJ, local.Data, 8);
         GPU.MakeVRAMFlat_BOBJCoherent(local);
         const bool changed = objDirty;
-        if (belle::compose::Sprites(1, changed ? objDirty.Min() : -1, changed ? objDirty.Max() : -1))
+        if (belle::compose::Sprites(1, changed, reinterpret_cast<const u32*>(local.Data)))
             return;
 #else
         GPU.MakeVRAMFlat_BOBJCoherent(objDirty);

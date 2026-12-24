@@ -65,6 +65,8 @@ waits for the next refresh of the display, so the rate falls to 30 at once.
 | Mario Kart DS, race | 58–60 |
 | Mario Kart DS, flight over the track | 51–58 |
 | Mario Kart DS, choice of driver and kart (GPU) | 29–40 |
+| Spirit Tracks, opening (CPU) | 42–45 |
+| Phantom Hourglass, opening | 50–55 |
 
 ### Estimates for the current version
 
@@ -80,7 +82,7 @@ one 64 KB. Layout alone moves them by a few percent between builds.
 | Platinum | 3.2–5.0 | | New Super Mario Bros. | 8.2–11.7 |
 | Spirit Tracks | 4.8–6.9 | | Mario Kart DS | 8.5–13.1 |
 | | | | Mario Kart DS, race | 9.3–14.3 |
-| | | | Mario Kart DS, flight | 6.9 (256 KB) |
+| Spirit Tracks, opening | 18.2 (64 KB) | | Mario Kart DS, flight | 6.9 (256 KB) |
 
 ## Lessons
 

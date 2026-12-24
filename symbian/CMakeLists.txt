@@ -42,8 +42,9 @@ else()
   symbian_enable_volume_keys(melonds)
   symbian_enable_native_leaves(melonds SOURCES app/audio.cpp)
   target_sources(melonds PRIVATE ${core})
-  # Bit 19 is UserEnvironment, for the microphone. Keep symbian.toml in step.
-  symbian_publish_executable(melonds UID3 0xe23d5408 CAPABILITIES 0x80000 HEAP_MAX 134217728 STACK_SIZE 524288)
+  # UserEnvironment (bit 19) for the microphone, SwEvent (bit 12) to take the
+  # camera key from the system. Keep symbian.toml in step.
+  symbian_publish_executable(melonds UID3 0xe23d5408 CAPABILITIES 0x81000 HEAP_MAX 134217728 STACK_SIZE 524288)
   target_compile_definitions(melonds PRIVATE $<$<COMPILE_LANGUAGE:C>:__SOFTFP=>)
   # The GLES window selects the SDK's streams runtime. These imported C
   # archives use Open C and must inherit that same runtime in this app.

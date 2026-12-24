@@ -13,10 +13,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <e32debug.h>
+#include <e32keys.h>
 #include <GLES2/gl2.h>
 namespace belle {
 namespace {
 using Kind = display::WindowInputKind;
+// Pressed halfway and fully
+constexpr struct {
+    int scan;
+    unsigned code;
+} cameraKeys[] = {{EStdKeyApplication19, EKeyApplication19}, {EStdKeyDevice7, EKeyDevice7}};
 } // namespace
 GLuint CompileShader(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
@@ -115,12 +121,23 @@ bool Display::Resize() {
     return true;
 }
 
+void Display::Capture(bool on) {
+    if (on == captured)
+        return;
+    captured = on;
+    if (!on)
+        return window->ReleaseCapturedKeys();
+    for (const auto &key : cameraKeys)
+        if (const auto status = window->CaptureKey(key.scan, key.code, 0x7fffffff); !status.ok())
+            guard::Log("camera key not available: %.60s", std::string(status.message()).c_str());
+}
+
 void Display::ClearInput() {
     // Fingers still down stay ignored until they lift
     for (auto &f : fingers)
         if (f.kind != Contact::Up) f = {Contact::Ignored};
     first = -1;
-    keys = 0;
+    keys = camera = 0;
 }
 
 void Display::ResetInput() {
@@ -159,12 +176,14 @@ bool Display::Poll(Input &input) {
         case Kind::kEndKeyClose:
             return false;
         case Kind::kFocusLost:
+            Capture(false);
             ClearInput();
             input.focused = input.touch.down = input.touch.began = false;
             input.buttons = 0;
             input.x = -1;
             break;
         case Kind::kFocusGained:
+            Capture(true);
             previous[0] = previous[1] = nullptr;
             stale = input.focused = input.refresh = true;
             break;
@@ -179,6 +198,10 @@ bool Display::Poll(Input &input) {
         case Kind::kKeyDown:
         case Kind::kKeyUp: {
             const bool down = e.kind == Kind::kKeyDown;
+            // Pressed halfway and fully. The first may be released after the other.
+            for (unsigned i = 0; i < 2; ++i)
+                if (e.scan_code == cameraKeys[i].scan)
+                    camera = down ? camera | 1u << i : camera & ~(1u << i);
             if (down && (e.scan_code == 0xa2 || e.scan_code == 0xa3))
                 volume::Key(e.scan_code == 0xa2 ? 1 : -1);
             constexpr struct {
@@ -187,7 +210,7 @@ bool Display::Poll(Input &input) {
             } map[] = {{'5', pad::A},      {0xa7, pad::A},      {3, pad::A},       {'1', pad::B},
                        {'*', pad::Select}, {0x7f, pad::Select}, {'0', pad::Start}, {0xa5, pad::Menu},
                        {15, pad::Right},   {14, pad::Left},     {16, pad::Up},     {17, pad::Down},
-                       {'6', pad::R},      {'4', pad::L},       {0xab, pad::L},    {'2', pad::X},
+                       {'6', pad::R},      {'4', pad::L},       {'2', pad::X},
                        {'3', pad::Y},      {0xa4, pad::Menu},   {0xc4, pad::Menu}};
             for (auto [scan, button] : map) {
                 if (scan != e.scan_code)
@@ -279,6 +302,7 @@ bool Display::Poll(Input &input) {
         }
     }
     input.buttons |= keys;
+    input.record = camera;
     for (auto &f : fingers)
         collect(f);
     return true;
@@ -348,8 +372,12 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
         padChange = {};
         built = landscape;
     }
+    const auto microphone = mic::Status();
     const auto patch = pad::Update({input.buttons, settings.rate ? (fps + 5) / 10 : -1,
-                                    mic::Status().live, volume::Shown()},
+                                    microphone.live     ? pad::State::MicOn
+                                    : microphone.wanted ? pad::State::MicOff
+                                                        : pad::State::NoMic,
+                                    volume::Shown()},
                                    !textures[2], padChange);
     if (!composed[0] && !composed[1] && !upload[0] && !upload[1] && !patch.data && !stale)
         return true;

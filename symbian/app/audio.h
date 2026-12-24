@@ -33,14 +33,15 @@ void Key(int direction); // from the window
 int Shown();             // the level for a moment after a key, else -1
 } // namespace volume
 
-// The microphone is opened while a game samples it and closed soon after.
-// It records on the thread of Audio, and only while one exists.
+// The phone plays no sound while it records, and some games sample the
+// microphone from start to end. So it opens only while the user holds the camera
+// key and a game samples it. It records on the thread of Audio, and only while one exists.
 namespace mic {
 struct State {
     int rate = 0, error = 0; // of the last attempt
-    bool live = false;
+    bool live = false, wanted = false; // records, a game samples it
 };
-void Allow(bool allowed); // false while paused
+void Allow(bool allowed); // by the user, false while paused
 void Want(bool wanted);   // the game reads it
 // Always fills the buffer with samples at 47.6 kHz, silence if need be.
 int Read(std::int16_t* out, int count);
