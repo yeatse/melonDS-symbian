@@ -14,12 +14,26 @@ using namespace melonDS;
 // between two draws costs the phone more than the draws. The shader wraps the
 // coordinates. Works as the loader of melonDS' Texcache, whose handles are
 // indices of slots.
+// The driver waits or copies the whole texture when a page changes that the GPU
+// still draws from. So a page has copies: a change goes to one that no recent
+// frame drew from, which takes over, and reaches the others when they are idle.
 struct Atlas {
     static constexpr u32 Budget = 12 * 1024 * 1024, Side = 512, HotSide = 256;
     // Texels at the corner of a page that make a white 8x8 texture
     static constexpr u32 White = 0x1f3f3f3f;
-    struct Page {
+    static constexpr u32 Idle = 3; // frames until the GPU has surely finished
+    struct Change {
+        u16 x, y, w, h;
+        std::vector<u32> texels;
+    };
+    struct Copy {
         GLuint name;
+        u32 drawn; // the last frame that draws from it, plus one
+        std::vector<Change> behind;
+    };
+    struct Page {
+        std::vector<Copy> copies;
+        u32 front;
         u16 w, h;
         bool hot;
         bool white;
@@ -38,7 +52,8 @@ struct Atlas {
     ~Atlas() { Clear(); }
     void Clear() {
         for (const Page &p : pages)
-            glDeleteTextures(1, &p.name);
+            for (const Copy &c : p.copies)
+                glDeleteTextures(1, &c.name);
         pages.clear();
         slots.assign(1, {});
         bytes = 0;
@@ -51,22 +66,65 @@ struct Atlas {
         p.w = w;
         p.h = h;
         p.hot = hot;
-        glGenTextures(1, &p.name);
-        glBindTexture(GL_TEXTURE_2D, p.name);
-        for (GLenum filter : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER})
-            glTexParameteri(GL_TEXTURE_2D, filter, GL_NEAREST);
-        for (GLenum wrap : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T})
-            glTexParameteri(GL_TEXTURE_2D, wrap, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        bytes += 4 * w * h;
-        pages.push_back(p);
+        // A texture of its own page rarely changes. One copy also has to do
+        // when half of the memory is gone.
+        const u32 wanted = hot ? 3 : w == Side && h == Side && bytes <= Budget / 2 ? 2 : 1;
+        do {
+            Copy &c = p.copies.emplace_back();
+            glGenTextures(1, &c.name);
+            glBindTexture(GL_TEXTURE_2D, c.name);
+            for (GLenum filter : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER})
+                glTexParameteri(GL_TEXTURE_2D, filter, GL_NEAREST);
+            for (GLenum wrap : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T})
+                glTexParameteri(GL_TEXTURE_2D, wrap, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            bytes += 4 * w * h;
+        } while (p.copies.size() < wanted && bytes + 4 * w * h <= Budget);
+        pages.push_back(std::move(p));
         return true;
+    }
+    bool Free(const Copy &c) const { return !c.drawn || frame - c.drawn + 1 >= Idle; }
+    static void Put(u32 x, u32 y, u32 w, u32 h, const u32 *data) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    }
+    // Brings a copy up to date and leaves it bound.
+    void Settle(Copy &c) {
+        glBindTexture(GL_TEXTURE_2D, c.name);
+        for (const Change &b : c.behind)
+            Put(b.x, b.y, b.w, b.h, b.texels.data());
+        c.behind.clear();
+    }
+    void Write(Page &p, u32 x, u32 y, u32 w, u32 h, const u32 *data) {
+        if (!Free(p.copies[p.front]))
+            for (u32 i = 0; i < p.copies.size(); ++i)
+                if (Free(p.copies[i])) {
+                    p.front = i;
+                    break;
+                }
+        for (Copy &c : p.copies) {
+            if (&c != &p.copies[p.front] && !Free(c)) {
+                std::erase_if(c.behind, [&](const Change &b) { return b.x == x && b.y == y && b.w == w && b.h == h; });
+                c.behind.push_back({u16(x), u16(y), u16(w), u16(h), {data, data + w * h}});
+                continue;
+            }
+            Settle(c);
+            Put(x, y, w, h, data);
+        }
+    }
+    // The texture of a page for drawing in this frame
+    GLuint Use(u32 n) {
+        Page &p = pages[n];
+        for (Copy &c : p.copies)
+            if (!c.behind.empty() && Free(c))
+                Settle(c);
+        p.copies[p.front].drawn = frame + 1;
+        return p.copies[p.front].name;
     }
     // The corner of every shared page is white, for polygons without texture.
     void Whiten(Page &p) {
         u32 texels[64];
         std::fill_n(texels, 64, White);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        Write(p, 0, 0, 8, 8, texels);
         p.rows[0] |= 1;
         p.white = true;
     }
@@ -136,8 +194,8 @@ struct Atlas {
         if (!slot)
             return;
         Slot &s = slots[slot];
-        // A page that the GPU still draws from may have to be copied before
-        // it can change. Animated textures move to small pages of their own.
+        // Animated textures move to small pages of their own, which have more
+        // copies.
         s.heat = s.frame && frame - s.frame < 64 ? std::min(s.heat + 1, 100) : 0;
         s.frame = frame;
         if (s.heat == 3 && !pages[s.page].hot) {
@@ -151,8 +209,7 @@ struct Atlas {
                 s = to;
             }
         }
-        glBindTexture(GL_TEXTURE_2D, pages[s.page].name);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, s.x, s.y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        Write(pages[s.page], s.x, s.y, w, h, data);
         profile::sample.texBytes += 4 * w * h;
         ++profile::sample.uploads;
     }

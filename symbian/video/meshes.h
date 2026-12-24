@@ -68,32 +68,44 @@ struct Meshes {
         u32 draw, base;
         u32 sides; // the culling bits of the polygon attributes
     };
-    std::vector<Point> fresh; // to be added to the buffer
+    // The driver waits or copies the whole buffer when it changes while the GPU
+    // reads it. So there are copies, and new points go to the one that has been
+    // idle for the longest time, together with all others that it lacks.
+    struct Copy {
+        GLuint name = 0;
+        u32 filled = 0, drawn = 0;
+    } copies[3];
+    std::vector<Point> all;
     std::vector<Palette> palettes;
     std::vector<Draw> draws;
     std::vector<Item> items, last;
     std::vector<u16> indices;
-    GLuint points = 0, orders[3]{};
-    unsigned turn = 0;
-    u32 top = 0, start = 0, epoch = 0, frame = 0;
+    GLuint orders[3]{};
+    unsigned turn = 0, front = 0;
+    u32 top = 0, epoch = 0, frame = 0;
     static inline u32 epochs = 0;
 
     ~Meshes() {
-        glDeleteBuffers(1, &points);
+        for (const Copy &c : copies)
+            glDeleteBuffers(1, &c.name);
         glDeleteBuffers(3, orders);
     }
     void Init() {
-        glGenBuffers(1, &points);
         glGenBuffers(3, orders);
-        glBindBuffer(GL_ARRAY_BUFFER, points);
-        glBufferData(GL_ARRAY_BUFFER, Capacity * sizeof(Point), nullptr, GL_STATIC_DRAW);
+        for (Copy &c : copies) {
+            glGenBuffers(1, &c.name);
+            glBindBuffer(GL_ARRAY_BUFFER, c.name);
+            glBufferData(GL_ARRAY_BUFFER, Capacity * sizeof(Point), nullptr, GL_STATIC_DRAW);
+        }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         Restart();
     }
     void Restart() {
         epoch = ++epochs;
-        top = start = 0;
-        fresh.clear();
+        top = 0;
+        all.clear();
+        for (Copy &c : copies)
+            c.filled = 0;
         last.clear();
         indices.clear();
     }
@@ -125,7 +137,7 @@ struct Meshes {
         const u32 info = (c.Attr >> 24 & 63) | (c.Attr >> 15 & 1) << 8 | (c.Attr & 0xff) << 16 |
                          u32((c.Attr & 0x3000) == 0x1000) << 24;
         for (const auto &p : mesh.Points) {
-            Point &to = fresh.emplace_back();
+            Point &to = all.emplace_back();
             to.x = p.X;
             to.y = p.Y;
             to.z = p.Z;
@@ -252,14 +264,19 @@ struct Meshes {
     }
     // Everything that needs the GPU before the first draw
     void Upload() {
-        if (!fresh.empty()) {
-            glBindBuffer(GL_ARRAY_BUFFER, points);
-            glBufferSubData(GL_ARRAY_BUFFER, start * sizeof(Point), fresh.size() * sizeof(Point), fresh.data());
-            start += fresh.size();
-            fresh.clear();
-        }
         if (draws.empty())
             return;
+        if (copies[front].filled < all.size()) {
+            for (u32 i = 0; i < 3; ++i)
+                if (copies[i].drawn < copies[front].drawn)
+                    front = i;
+            Copy &c = copies[front];
+            glBindBuffer(GL_ARRAY_BUFFER, c.name);
+            glBufferSubData(GL_ARRAY_BUFFER, c.filled * sizeof(Point), (all.size() - c.filled) * sizeof(Point),
+                            &all[c.filled]);
+            c.filled = all.size();
+        }
+        copies[front].drawn = frame;
         // Mostly the same meshes as before
         const bool same = items.size() == last.size() && !memcmp(items.data(), last.data(), items.size() * sizeof(Item));
         if (!same || indices.empty())
@@ -305,7 +322,7 @@ struct Meshes {
     void Pointers() {
         for (int i = 0; i < 7; ++i)
             glEnableVertexAttribArray(i);
-        glBindBuffer(GL_ARRAY_BUFFER, points);
+        glBindBuffer(GL_ARRAY_BUFFER, copies[front].name);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, orders[turn]);
         const auto at = [](std::size_t offset) { return reinterpret_cast<const void *>(offset); };
         glVertexAttribPointer(0, 4, GL_SHORT, GL_FALSE, sizeof(Point), at(offsetof(Point, x)));

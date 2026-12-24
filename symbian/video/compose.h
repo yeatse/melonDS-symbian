@@ -8,9 +8,11 @@ class GPU;
 namespace belle::compose {
 bool Start(melonDS::GPU &gpu);
 void Stop();
-void CheckColors(); // logs which colors the GPU gets wrong
+void CheckBytes(); // logs which bytes the GPU gets wrong
 void Prove(); // tries the shaders on a new phone, see guard.h
 void Begin();
+// Call it before the changes of object tiles are taken over.
+void PrepareSprites(unsigned engine);
 bool Sprites(unsigned engine, int dirtyFirst, int dirtyLast);
 const melonDS::u16 *SpriteState(unsigned engine, unsigned &disp);
 bool Line(unsigned engine, unsigned line, const melonDS::u32 *sprites, const melonDS::u8 *window);

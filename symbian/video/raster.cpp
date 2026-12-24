@@ -184,10 +184,6 @@ void Prove() {
     std::unique_ptr<Scene> scene(new Scene(atlas));
     scene->Programs();
 }
-void CheckColors() {
-    Atlas atlas;
-    std::unique_ptr<Scene>(new Scene(atlas))->CheckColors();
-}
 void Stop() {
     compose::Stop();
     renderer.reset();

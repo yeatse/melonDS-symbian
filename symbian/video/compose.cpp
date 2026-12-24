@@ -86,69 +86,59 @@ void main(){
 }
 )";
 
-// A part of the screen: for each eight lines the range of columns, eight pixels
-// wide. A full-screen pass costs the GPU of the phone about a millisecond.
+// A part of the screen: for each eight lines a bit for eight pixels, the left
+// ones first. A full-screen pass costs the GPU of the phone about a millisecond.
 struct Area {
-    static constexpr int Rows = 24, Columns = 32;
-    u8 first[Rows], last[Rows];
-    Area() { Clear(); }
-    void Clear() {
-        memset(first, Columns, Rows);
-        memset(last, 0, Rows);
-    }
-    void Fill() {
-        memset(first, 0, Rows);
-        memset(last, Columns, Rows);
-    }
+    static constexpr int Rows = 24;
+    u32 rows[Rows]{};
+    void Clear() { memset(rows, 0, sizeof(rows)); }
+    void Fill() { memset(rows, 255, sizeof(rows)); }
     bool Empty() const {
-        for (int i = 0; i < Rows; ++i)
-            if (first[i] < last[i])
-                return false;
-        return true;
+        return std::all_of(rows, rows + Rows, [](u32 row) { return !row; });
     }
-    void Add(int x, int y, int w, int h) {
+    // Calls f(row, bits) for a rectangle.
+    template <typename F> static void Each(int x, int y, int w, int h, F &&f) {
         const int l = std::max(x, 0) >> 3, r = (std::min(x + w, 256) + 7) >> 3;
         if (l >= r)
             return;
-        for (int i = std::max(y, 0) >> 3, end = (std::min(y + h, 192) + 7) >> 3; i < end; ++i) {
-            first[i] = std::min<int>(first[i], l);
-            last[i] = std::max<int>(last[i], r);
-        }
+        const u32 bits = (r == 32 ? ~0u : (1u << r) - 1) & ~0u << l;
+        for (int i = std::max(y, 0) >> 3, end = (std::min(y + h, 192) + 7) >> 3; i < end; ++i)
+            f(i, bits);
+    }
+    void Add(int x, int y, int w, int h) {
+        Each(x, y, w, h, [&](int i, u32 bits) { rows[i] |= bits; });
+    }
+    bool Contains(int x, int y, int w, int h) const {
+        bool all = true;
+        Each(x, y, w, h, [&](int i, u32 bits) { all &= !(bits & ~rows[i]); });
+        return all;
     }
     void Add(const Area &a) {
-        for (int i = 0; i < Rows; ++i) {
-            first[i] = std::min(first[i], a.first[i]);
-            last[i] = std::max(last[i], a.last[i]);
-        }
+        for (int i = 0; i < Rows; ++i)
+            rows[i] |= a.rows[i];
     }
     void Cut(const Area &a) {
-        for (int i = 0; i < Rows; ++i) {
-            first[i] = std::max(first[i], a.first[i]);
-            last[i] = std::min(last[i], a.last[i]);
-        }
+        for (int i = 0; i < Rows; ++i)
+            rows[i] &= a.rows[i];
     }
 };
-// The same as rectangles that do not overlap, within a range of lines. With
-// spare pixels to waste there are fewer of them.
+// The same as rectangles that do not overlap, within a range of lines. A loose
+// shape has one rectangle side by side, and few of them.
 struct Shape {
     struct Rect {
         int x, y, w, h;
-    } rects[Area::Rows];
+    } rects[Area::Rows * 16];
     unsigned count = 0;
-    float points[Area::Rows * 12];
-    Shape(const Area &a, int from, int to, int spare = 0) {
+    float points[Area::Rows * 16 * 12];
+    Shape(const Area &a, int from, int to, bool loose) {
         for (int i = from / 8; i * 8 < to; ++i) {
-            if (a.first[i] >= a.last[i])
-                continue;
-            const int l = a.first[i] * 8, r = a.last[i] * 8, top = std::max(i * 8, from), end = std::min(i * 8 + 8, to);
-            if (Rect *b = count ? &rects[count - 1] : nullptr; b && b->y + b->h == top) {
-                const int x = std::min(b->x, l), w = std::max(b->x + b->w, r) - x;
-                if (w * (b->h + end - top) - b->w * b->h - (r - l) * (end - top) <= spare) {
-                    *b = {x, b->y, w, end - b->y};
-                    continue;
-                }
+            const int top = std::max(i * 8, from), h = std::min(i * 8 + 8, to) - top;
+            for (u32 bits = a.rows[i]; bits;) {
+                const int l = __builtin_ctz(bits), gap = loose ? 0 : ~(bits >> l) ? __builtin_ctz(~(bits >> l)) : 32;
+                const int r = loose ? 32 - __builtin_clz(bits) : std::min(32, l + gap);
+                bits = r == 32 ? 0 : bits & ~0u << r;
+                Add({l * 8, top, (r - l) * 8, h}, loose);
             }
-            rects[count++] = {l, top, r - l, end - top};
         }
         float *p = points;
         for (unsigned i = 0; i < count; ++i)
@@ -156,6 +146,20 @@ struct Shape {
                 *p++ = (rects[i].x + (corner & 1) * rects[i].w) / 128.f - 1;
                 *p++ = (rects[i].y + (corner >> 1) * rects[i].h) / 96.f - 1;
             }
+    }
+    void Add(const Rect &n, bool loose) {
+        // Longer rather than one more, for a loose shape at the cost of some pixels
+        for (unsigned i = count; i && rects[i - 1].y + rects[i - 1].h >= n.y; --i) {
+            Rect &b = rects[i - 1];
+            if (b.y + b.h != n.y)
+                continue;
+            const int x = std::min(b.x, n.x), w = std::max(b.x + b.w, n.x + n.w) - x;
+            if (loose ? w * (b.h + n.h) - b.w * b.h - n.w * n.h <= 1024 : b.x == n.x && b.w == n.w) {
+                b = {x, b.y, w, b.h + n.h};
+                return;
+            }
+        }
+        rects[count++] = n;
     }
     Area Covered() const {
         Area a;
@@ -186,6 +190,24 @@ struct SpriteBatch {
     u8 solid = 0, semi = 0;
     // What they cover, for solid and translucent objects of each priority
     Area covers[2][4];
+    // Bitmap objects that show a capture where it was taken
+    struct Pictures {
+        Area area;
+        int bank = -1, priority = 0, last = 0; // of the highest index
+        bool Behind(const u16 *p, int n) const {
+            const int prio = p[2] >> 10 & 3;
+            return bank >= 0 && (prio > priority || (prio == priority && n > last));
+        }
+        // Games leave unused objects behind the picture, at the corner.
+        bool Hides(const u16 *p, int n) const {
+            if (!Behind(p, n) || (p[0] & 0xc00) == 0x800)
+                return false;
+            const int shape = (p[0] >> 14) | ((p[1] >> 12) & 12), twice = (p[0] >> 8 & 3) == 3;
+            const int w = width[shape] << twice, h = height[shape] << twice;
+            const int x = s32(u32(p[1]) << 23) >> 23, y = p[0] & 255;
+            return area.Contains(x, y, w, h) && area.Contains(x, y - 256, w, h);
+        }
+    } pictures;
     static constexpr int width[] = {8, 16, 8, 8, 16, 32, 8, 8, 32, 32, 16, 8, 64, 64, 32, 8};
     static constexpr int height[] = {8, 8, 16, 8, 16, 8, 32, 8, 32, 16, 32, 8, 64, 32, 64, 8};
     // Adds an object of the OAM to an area.
@@ -209,6 +231,35 @@ struct SpriteBatch {
                 Cover(a, after + i);
             }
     }
+    // The held banks that objects show in another way, as those need the bytes
+    u32 Others(const u16 *oam, u32 disp, const u32 *map, unsigned pages, u32 held) {
+        u32 found = 0;
+        pictures = Find(oam, disp, map, pages, held);
+        for (int n = 0; n < 128; ++n) {
+            const u16 *p = oam + 4 * n;
+            if ((p[0] >> 8 & 3) == 2 || Shows(p, disp, map, pages, held) || pictures.Hides(p, n))
+                continue;
+            const int shape = (p[0] >> 14) | ((p[1] >> 12) & 12);
+            // Something that looks out from behind the picture
+            if ((p[2] >> 10 & 3) == pictures.priority && pictures.Behind(p, n))
+                found |= 1u << pictures.bank;
+            const bool direct = (p[0] >> 10 & 3) == 3;
+            const int w = width[shape], h = height[shape];
+            unsigned first, bytes;
+            if (direct) {
+                unsigned stride;
+                first = Bitmap(p, disp, w, stride);
+                bytes = stride * h;
+            } else {
+                const unsigned unit = (p[0] & 8192) ? 2 : 1;
+                first = (p[2] & 1023) << ((disp & 16) ? 5 + (disp >> 20 & 3) : 5);
+                bytes = (disp & 16) ? w * h / 2 * unit : 1024 * h / 8;
+            }
+            for (unsigned page = first >> 14; page <= (first + bytes - 1) >> 14; ++page)
+                found |= map[page % pages] & held;
+        }
+        return found;
+    }
     ~SpriteBatch() {
         if (program)
             glDeleteProgram(program);
@@ -222,8 +273,49 @@ struct SpriteBatch {
         pitch = glGetUniformLocation(program, "rowPitch");
         return pitch >= 0;
     }
-    bool Build(const u16 *oam, u32 disp, bool mosaic) {
+    // Bytes of a bitmap object: the first one and those from line to line
+    static unsigned Bitmap(const u16 *p, u32 disp, int w, unsigned &stride) {
+        const unsigned tile = p[2] & 1023;
+        stride = (disp & 0x40) ? w * 2 : (disp & 0x20) ? 512 : 256;
+        return (disp & 0x40)   ? tile << (7 + ((disp >> 22) & 1))
+               : (disp & 0x20) ? (tile & 31) << 4 | (tile & 0x3e0) << 7
+                               : (tile & 15) << 4 | (tile & 0x3f0) << 7;
+    }
+    // The bank whose capture a solid bitmap object shows in its place, or -1.
+    // Games cover a screen with such objects for 3D on both screens.
+    static int Picture(const u16 *p, u32 disp, const u32 *map, unsigned pages, u32 held) {
+        if (!held || (p[0] & 0x1f00) != 0xc00 || (p[1] & 0x3000) || p[2] >> 12 != 15 || (disp & 0x60) == 0x60)
+            return -1;
+        unsigned stride;
+        const int w = width[(p[0] >> 14) | ((p[1] >> 12) & 12)];
+        const unsigned first = Bitmap(p, disp, w, stride), page = first >> 14;
+        const u32 banks = map[page % pages];
+        if (stride != 512 || (p[1] & 511) != (first & 511) / 2 || (p[0] & 255u) != (first >> 9 & 255) ||
+            (p[0] & 255) >= 192 || !(banks & held) || (banks & (banks - 1)))
+            return -1;
+        return __builtin_ctz(banks);
+    }
+    static Pictures Find(const u16 *oam, u32 disp, const u32 *map, unsigned pages, u32 held) {
+        Pictures found;
+        for (int n = 0; held && n < 128; ++n) {
+            const u16 *p = oam + 4 * n;
+            const int bank = Picture(p, disp, map, pages, held), prio = p[2] >> 10 & 3;
+            if (bank < 0 || (found.bank >= 0 && (found.bank != bank || found.priority != prio)))
+                continue;
+            found.bank = bank;
+            found.priority = prio;
+            found.last = n;
+            Cover(found.area, p);
+        }
+        return found;
+    }
+    bool Shows(const u16 *p, u32 disp, const u32 *map, unsigned pages, u32 held) const {
+        return pictures.bank >= 0 && Picture(p, disp, map, pages, held) == pictures.bank &&
+               (p[2] >> 10 & 3) == pictures.priority;
+    }
+    bool Build(const u16 *oam, u32 disp, bool mosaic, const u32 *map, unsigned pages, u32 held) {
         count = visible = 0;
+        pictures = Find(oam, disp, map, pages, held);
         for (auto &kind : covers)
             for (Area &a : kind)
                 a.Clear();
@@ -244,6 +336,8 @@ struct SpriteBatch {
                           bh = h << (type == 3);
                 const int x = s32(u32(p[1]) << 23) >> 23, y = p[0] & 255;
                 if (x <= -bw || (y >= 192 && y + bh <= 256))
+                    continue;
+                if (Shows(p, disp, map, pages, held) || pictures.Hides(p, n))
                     continue;
                 if ((p[0] & 0x1000) && mosaic && !cutout)
                     return false;
@@ -280,14 +374,12 @@ struct SpriteBatch {
                 if (kind == 3) {
                     if (!(p[2] >> 12) || (disp & 0x60) == 0x60)
                         continue;
-                    const unsigned tile = p[2] & 1023;
-                    const unsigned bytes = (disp & 0x40)   ? tile << (7 + ((disp >> 22) & 1))
-                                           : (disp & 0x20) ? (tile & 31) << 4 | (tile & 0x3e0) << 7
-                                                           : (tile & 15) << 4 | (tile & 0x3f0) << 7;
+                    unsigned stride;
+                    const unsigned bytes = Bitmap(p, disp, w, stride);
                     v.block = (bytes & 511) / 32.f;
                     v.row = bytes >> 9;
                     v.unit = 4;
-                    v.stride = (disp & 0x40) ? w * 2 : (disp & 0x20) ? 512 : 256;
+                    v.stride = stride;
                     v.attr = 193 + (p[2] >> 12);
                 }
                 if (!cutout) {
@@ -346,7 +438,9 @@ struct Registers {
     u8 mosaic, mosaicSize;
     s16 offset3D;
     bool full; // needs the shader with every feature
-    u8 unused;
+    // One more than the bank of the capture that a layer, and last the
+    // objects, show without using the bytes of the bank
+    u8 picture[5];
     struct Matrix {
         s32 ox, oy;
         s16 a, b, c, d;
@@ -364,6 +458,7 @@ struct Strip {
     bool objTiles = false; // the texture of object tiles is complete
     u8 solid = 0, semi = 0; // priorities of the objects drawn on the GPU
     Area covers[2][4];
+    SpriteBatch::Pictures pictures;
     // Where objects changed since the retained result
     Area touched;
     u32 disp = 0;
@@ -590,8 +685,10 @@ void main(){
 };
 // Full captures of engine A that stay on the GPU. Games show 3D on both
 // screens this way: one bank receives the picture of a frame, while the
-// other engine displays the bank of the frame before as a bitmap. The
-// textures hold the bytes of the VRAM bank, like the tile textures.
+// other engine displays the bank of the frame before as a bitmap or as
+// bitmap objects. The textures hold colors like the output of 3D in DS units,
+// not the bytes of the bank: the phone changes some bytes when a shader packs
+// two channels into one, and a picture without packing takes less work.
 struct Captures {
     static constexpr char source[] = R"(
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -601,21 +698,15 @@ precision mediump float;
 #endif
 uniform sampler2D image;
 uniform float kind;
-float rem(float x,float n,float r){return x-n*floor(x*r);}
-vec2 pack(float x) {
-    vec4 t=floor(texture2D(image,vec2((x+0.5)*.00390625,gl_FragCoord.y/192.))*255.+0.5);
-    float a=1.;
-    if(kind>0.5) {
-        a=kind>1.5 && kind<2.5?t.a:floor(t.a*.125);
-        if(kind>2.5) t.rgb=a>30.5?floor(t.rgb*.25):min(vec3(63.),floor(t.rgb*(63.75/max(t.a,1.))+0.5));
+void main(){
+    vec4 t=floor(texture2D(image,gl_FragCoord.xy/vec2(256.,192.))*255.+.5);
+    float a=31.;
+    if(kind>.5) {
+        a=kind>1.5&&kind<2.5?t.a:floor(t.a*.125);
+        if(kind>2.5) t.rgb=a>30.5?floor(t.rgb*.25):min(vec3(63.),floor(t.rgb*(63.75/max(t.a,1.))+.5));
         else if(kind<1.5) t.rgb=floor(t.rgb*.25);
     }
-    vec3 c=floor(t.rgb*.5);
-    return vec2(c.r+rem(c.g,8.,.125)*32.,floor(c.g*.125)+c.b*4.+(a>0.?128.:0.));
-}
-void main(){
-    float x=floor(gl_FragCoord.x)*2.;
-    gl_FragColor=vec4(pack(x),pack(x+1.))/255.+.001;
+    gl_FragColor=vec4(floor(t.rgb*.5)*2.,a>.5?31.:0.)/255.+.001;
 }
 )";
     static constexpr unsigned Rows = 192;
@@ -640,35 +731,42 @@ void main(){
         kind = glGetUniformLocation(program, "kind");
         return kind >= 0 && glGetError() == GL_NO_ERROR;
     }
-    void Pack(unsigned to, GLuint image, int encoding, unsigned rows) {
+    void Grab(unsigned to, GLuint image, int encoding, unsigned rows) {
         if (!fbo[to]) {
             glGenTextures(1, &textures[to]);
-            InitTexture(textures[to], 128, Rows);
+            InitTexture(textures[to], 256, Rows);
             glGenFramebuffers(1, &fbo[to]);
             gpu_stats::Bind(fbo[to]);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[to], 0);
         } else
             gpu_stats::Bind(fbo[to]);
-        glViewport(0, 0, 128, rows);
+        glViewport(0, 0, 256, rows);
         glDisable(GL_DITHER);
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(program);
         glUniform1f(kind, float(encoding));
+        glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, image);
         static constexpr float rect[] = {-1, -1, 1, -1, -1, 1, 1, 1};
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, rect);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
-    // Reads a bank back for the CPU
+    // Writes the picture into the bank for the CPU and the tile textures
     void Store(GPU &gpu, unsigned from, unsigned rows = Rows) {
         held &= ~(1u << from);
         if (guard::Lost() || !rows)
             return;
+        std::unique_ptr<u32[]> image(new u32[256 * rows]);
         gpu_stats::Bind(fbo[from]);
-        glReadPixels(0, 0, 128, rows, GL_RGBA, GL_UNSIGNED_BYTE, gpu.VRAM[from]);
+        glReadPixels(0, 0, 256, rows, GL_RGBA, GL_UNSIGNED_BYTE, image.get());
         gpu_stats::Bind(0);
-        gpu.VRAMDirty[from].SetRange(0, rows);
+        u16 *to = reinterpret_cast<u16 *>(gpu.VRAM[from]);
+        for (unsigned i = 0; i < 256 * rows; ++i) {
+            const u32 c = image[i];
+            to[i] = (c >> 1 & 31) | (c >> 4 & 992) | (c >> 7 & 31744) | (c >> 24 ? 0x8000 : 0);
+        }
+        gpu.VRAMDirty[from].SetRange(0, Rows);
         gpu.PendingLayers = 15;
         ++profile::sample.reads;
     }
@@ -681,7 +779,6 @@ struct Mixer {
     // Engine B often receives the same map every VBlank. Compare only
     // dirty rows against the last uploaded image, including remaps.
     u32 mirror[32768];
-    u32 copied[8]{}; // rows of engine B that differ from it
     bool mirrored = false;
     bool swap = false;
     Strip side[2];
@@ -777,10 +874,9 @@ struct Mixer {
         return seen;
     }
     // Whether the lines of the batch need tile memory that is about to change
-    bool Reads(unsigned engine, const u32 *rows) {
+    bool Reads(unsigned engine, const u32 *rows) { return Reads(engine, side[engine].reg, rows, Visible(engine)); }
+    bool Reads(unsigned engine, const Registers &q, const u32 *rows, unsigned shown) {
         const auto &s = side[engine];
-        const auto &q = s.reg;
-        const unsigned shown = Visible(engine);
         const auto any = [&](unsigned first, unsigned count) {
             for (unsigned n = 0; n < count; ++n)
                 if (Bit(rows, (first + n) & (s.height - 1)))
@@ -788,14 +884,14 @@ struct Mixer {
             return false;
         };
         for (unsigned i = 0; i < 4; ++i) {
-            if (!(shown & 1 << i) || (!i && !engine && (q.disp & 8)))
+            if (!(shown & 1 << i) || (!i && !engine && (q.disp & 8)) || q.picture[i])
                 continue;
             const u16 cnt = q.bg[i];
             const unsigned size = cnt >> 14, kind = Kind(q, i);
             const unsigned tiles = (((cnt & 60) << 12) + (engine ? 0 : (q.disp & 0x07000000) >> 8)) >> 9;
             const unsigned map = (((cnt & 0x1f00) << 3) + (engine ? 0 : (q.disp & 0x38000000) >> 11)) >> 9;
             bool hit;
-            if (const int first = PlainBitmap(q, i); first >= 0 && (q.matrix[i - 2].oy >> 8) + s.to <= 256)
+            if (const int first = PlainBitmap(q, i); first >= 0 && s.from != s.to && (q.matrix[i - 2].oy >> 8) + s.to <= 256)
                 hit = any(first + s.from, s.to - s.from);
             else if (kind == layers::Bitmap8 || kind == layers::Bitmap16) {
                 static constexpr u16 rows8[] = {32, 128, 256, 512};
@@ -821,7 +917,7 @@ struct Mixer {
         glViewport(0, 0, 256, 192);
         glDisable(GL_DITHER);
         glDisable(GL_BLEND);
-        const Shape shape(wanted, s.from, s.to, 1024);
+        const Shape shape(wanted, s.from, s.to, true);
         // Nothing may be drawn twice or left out where the rectangles are larger.
         const Area area = shape.Covered();
         const unsigned tint = q.brightness >> 14, level = std::min(16, int(q.brightness & 31));
@@ -872,10 +968,6 @@ struct Mixer {
             }
             glActiveTexture(GL_TEXTURE6);
             glBindTexture(GL_TEXTURE_2D, s.textures[7]);
-        }
-        if (scene) {
-            glActiveTexture(GL_TEXTURE4);
-            glBindTexture(GL_TEXTURE_2D, raster::Texture());
         }
         if (q.full) {
             glActiveTexture(GL_TEXTURE5);
@@ -951,11 +1043,20 @@ struct Mixer {
                 if (!on && !(window && effect))
                     break;
                 if (full)
-                    glUniform4f(p->gate, window ? layer : 0, window && effect ? on : -1, q.cutout, q.offset3D);
+                    glUniform4f(p->gate, window ? layer : 0, window && effect ? on : -1, q.cutout, layer == 1 ? q.offset3D : 0);
                 paint(on ? with : blend == Pixel ? Pixel : None, second, on && effect && mode != 1, priority);
             }
             if (below != Mixed && second != (below == Yes))
                 below = Mixed;
+        };
+
+        // Captures look like 3D in DS units.
+        auto showCapture = [&](unsigned bank) {
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_2D, captures.textures[bank]);
+            glActiveTexture(GL_TEXTURE0);
+            select(layers::Scene, window);
+            glUniform4f(p->map, 1, 0, 0, 0);
         };
 
         const bool bright = (mode == 2 || mode == 3) && (firsts & 32);
@@ -992,6 +1093,9 @@ struct Mixer {
                     continue;
                 if (!i && scene) {
                     const bool full = window || q.offset3D;
+                    glActiveTexture(GL_TEXTURE4);
+                    glBindTexture(GL_TEXTURE_2D, raster::Texture());
+                    glActiveTexture(GL_TEXTURE0);
                     select(layers::Scene, full);
                     glUniform4f(p->map, raster::Encoding(), 0, 0, 0);
                     draw(1, Pixel, full, -1, 1, 1);
@@ -1003,6 +1107,11 @@ struct Mixer {
                 const bool mosaic = q.mosaic & 1 << i, colors = (q.disp & 0x40000000) && !plain && matrix != wide;
                 const bool full = window || mosaic || colors;
                 const int slot = i < 2 && (cnt & 0x2000) ? i + 2 : i, size = cnt >> 14;
+                if (q.picture[i]) {
+                    showCapture(q.picture[i] - 1);
+                    draw(1 << i, None, window, -1, 1, 1);
+                    continue;
+                }
                 select(Kind(q, i), full);
                 if (matrix) {
                     const auto &m = q.matrix[i - 2];
@@ -1025,13 +1134,25 @@ struct Mixer {
                 draw(1 << i, None, full, colors ? 16 + 16 * slot : -1, mosaic ? 1 + (q.mosaicSize & 15) : 1,
                      mosaic ? 1 + (q.mosaicSize >> 4) : 1);
             }
+            if (q.picture[4] && s.pictures.priority == priority) {
+                Area seen = area;
+                seen.Cut(s.pictures.area);
+                if (const Shape objects(seen, s.from, s.to, false); objects.count) {
+                    now = &objects;
+                    now->Bind();
+                    showCapture(q.picture[4] - 1);
+                    draw(16, None, window, -1, 1, 1);
+                    now = &shape;
+                    now->Bind();
+                }
+            }
             for (int kind = 0; kind < 2; ++kind) {
                 if (!((kind ? semi : solid) >> priority & 1))
                     continue;
                 Area seen = area;
                 if (s.gpuObj)
                     seen.Cut(s.covers[kind][priority]);
-                const Shape objects(seen, s.from, s.to);
+                const Shape objects(seen, s.from, s.to, false);
                 if (!objects.count)
                     continue;
                 now = &objects;
@@ -1063,6 +1184,7 @@ struct Mixer {
             s.from = s.to;
             return;
         }
+        profile::Timer timer(profile::sample.mix);
         UploadTiles(engine);
         const auto &q = s.reg;
         bool window = q.disp & 0xe000, sprites = q.enable & 16,
@@ -1100,12 +1222,6 @@ struct Mixer {
         s.from = s.to;
     }
 
-    // Finds the captured bank behind a row of a 128 KiB area. Its bytes
-    // are only on the GPU.
-    int HeldRow(const u32 *map, unsigned row) const {
-        const u32 mask = map[row / 32] & captures.held;
-        return mask && (row & 255) < Captures::Rows ? __builtin_ctz(mask) : -1;
-    }
     // Removes the rows whose bytes are only on the GPU from a set of changes.
     void DropHeld(const u32 *map, u64 *rows, unsigned pages) const {
         for (unsigned i = 0; captures.held && i < pages; ++i)
@@ -1124,27 +1240,46 @@ struct Mixer {
             }
         return all;
     }
-    // Copies captured rows into the bound texture and hands the others to
-    // the CPU upload.
-    template <typename F> void Split(const u32 *map, unsigned start, unsigned end, F &&cpu, unsigned *mark = nullptr) {
-        if (!captures.held)
-            return cpu(start, end);
-        while (start < end) {
-            const int bank = HeldRow(map, start);
-            unsigned stop = start + 1;
-            while (stop < end && HeldRow(map, stop) == bank && (bank < 0 || (stop & 255)))
-                ++stop;
-            if (bank < 0)
-                cpu(start, stop);
-            else {
-                gpu_stats::Bind(captures.fbo[bank]);
-                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 0, start & 255, 128, stop - start);
-                if (mark)
-                    for (unsigned i = start; i < stop; ++i)
-                        mark[i / 32] |= 1u << (i & 31);
-            }
-            start = stop;
+    // The bank whose capture a layer shows in place, plus one
+    unsigned Picture(const Registers &q, unsigned i, const u32 *map) {
+        const int first = PlainBitmap(q, i);
+        if (first < 0 || (first & 255) || (q.matrix[i - 2].oy >> 8) > 64)
+            return 0;
+        const u32 banks = map[first >> 5];
+        return (banks & captures.held) && !(banks & (banks - 1)) ? __builtin_ctz(banks) + 1 : 0;
+    }
+    // Finds the layers that show captures and writes those captures back that
+    // layers need in another form.
+    void Pictures(unsigned engine, Registers &q, unsigned shown) {
+        const u32 *map = engine ? gpu.VRAMMap_BBG : gpu.VRAMMap_ABG;
+        for (unsigned bank = 0; bank < 4; ++bank) {
+            for (unsigned i = 2; i < 4; ++i)
+                q.picture[i] = shown >> i & 1 ? Picture(q, i, map) : 0;
+            if (!(captures.held >> bank & 1))
+                continue;
+            u32 rows[32]{}, any = 0;
+            for (unsigned page = 0; page < side[engine].height / 32; ++page)
+                if ((map[page] >> bank & 1) && (page & 7) < Captures::Rows / 32)
+                    any |= rows[page] = ~0u;
+            if (any && Reads(engine, q, rows, shown))
+                captures.Store(gpu, bank);
         }
+    }
+    // The same for objects, before their tiles are brought up to date
+    void PrepareSprites(unsigned e) {
+        const u32 *map = e ? gpu.VRAMMap_BOBJ : gpu.VRAMMap_AOBJ;
+        const unsigned pages = e ? 8 : 16;
+        u32 mapped = 0;
+        for (unsigned i = 0; i < pages; ++i)
+            mapped |= map[i];
+        const auto &q = e ? gpu.GPU2D_B : gpu.GPU2D_A;
+        if (!(mapped & captures.held) || !q.OBJEnable ||
+            !((gpu.PendingLayers & 4u << e) || (gpu.OAMDirty & 1u << e) || q.DispCnt != side[e].disp))
+            return;
+        Separate(map, pages);
+        for (u32 banks = batch.Others(reinterpret_cast<const u16 *>(gpu.OAM + 1024 * e), q.DispCnt, map, pages,
+                                             captures.held); banks; banks &= banks - 1)
+            captures.Store(gpu, __builtin_ctz(banks));
     }
     // The bank that receives the display capture of this frame
     void BeginCapture() {
@@ -1179,9 +1314,11 @@ struct Mixer {
         const int to = captures.bank;
         captures.bank = -1;
         captures.held &= ~(1u << to);
+        gpu.VRAMDirty[to].SetRange(0, Captures::Rows);
+        gpu.PendingLayers = 15;
         if (!rows || guard::Lost())
             return;
-        captures.Pack(to, side[0].textures[4], 0, rows);
+        captures.Grab(to, side[0].textures[4], 0, rows);
         captures.Store(gpu, to, rows);
         Tint(rows);
         if (captures.tinted) {
@@ -1200,9 +1337,13 @@ struct Mixer {
         captures.bank = -1;
         guard::Use use(guard::Capture);
         const bool scene = captures.only3D;
-        captures.Pack(to, scene ? raster::Texture() : side[0].textures[4], scene ? 1 + raster::Encoding() : 0,
+        captures.Grab(to, scene ? raster::Texture() : side[0].textures[4], scene ? 1 + raster::Encoding() : 0,
                       Captures::Rows);
         captures.held |= 1u << to;
+        for (auto &s : side)
+            for (u8 shown : s.retained.picture)
+                if (shown == to + 1)
+                    s.reusable = false;
         gpu.VRAMDirty[to].SetRange(0, Captures::Rows);
         gpu.PendingLayers = 15;
         Tint(192);
@@ -1314,8 +1455,10 @@ struct Mixer {
         u32 any = 0;
         for (unsigned i = 0; i < N / 32; ++i)
             any |= rows[i];
-        if (s.from != s.to && any && (captures.held || Reads(engine, rows)))
+        if (s.from != s.to && any && Reads(engine, rows))
             Flush(engine);
+        // Rows of captures follow when their bank is written back.
+        DropHeld(engine ? gpu.VRAMMap_BBG : gpu.VRAMMap_ABG, dirty.Data, N / 32);
         flatten();
         if (!any && s.known)
             return;
@@ -1324,21 +1467,14 @@ struct Mixer {
             s.checked[i] &= ~s.staleRows[i];
         }
         s.stale = true;
-        if (captures.held) {
-            Flush(engine);
-            UploadTiles(engine);
-        }
     }
     void UploadTiles(unsigned engine) {
         auto &s = side[engine];
         if (!s.stale)
             return;
         s.stale = false;
-        const u32 *map = engine ? gpu.VRAMMap_BBG : gpu.VRAMMap_ABG;
         const u8 *mem = engine ? gpu.VRAMFlat_BBG : gpu.VRAMFlat_ABG;
-        bool bound = false, captured = false;
-        for (u32 rows : copied)
-            captured |= rows != 0;
+        bool bound = false;
         auto bind = [&] {
             if (!bound) {
                 s.reusable = false;
@@ -1350,12 +1486,7 @@ struct Mixer {
         auto cpu = [&](unsigned start, unsigned end) {
             if (engine) {
                 u32 *old = mirror + 128 * start;
-                bool same = mirrored && EqualPixels(old, mem + 512 * start, 128 * (end - start));
-                for (unsigned i = start; i < end && captured; ++i) {
-                    same &= !(copied[i / 32] >> (i & 31) & 1);
-                    copied[i / 32] &= ~(1u << (i & 31));
-                }
-                if (same)
+                if (mirrored && EqualPixels(old, mem + 512 * start, 128 * (end - start)))
                     return;
                 memcpy(old, mem + 512 * start, 512 * (end - start));
             }
@@ -1379,11 +1510,7 @@ struct Mixer {
             for (unsigned next = end; next < s.height && next <= end + 2; ++next)
                 if (Bit(s.staleRows, next))
                     end = next + 1;
-            if (captures.held) {
-                bind();
-                Split(map, row, end, cpu, engine ? copied : nullptr);
-            } else
-                cpu(row, end);
+            cpu(row, end);
             row = end;
         }
         memset(s.staleRows, 0, sizeof(s.staleRows));
@@ -1414,8 +1541,8 @@ struct Mixer {
             ((d >> 16) & 3) != 1 ||
             (!e && (d & 8) && (q.LayerEnable & 1) && !raster::Target()))
             return soft();
-        if (first >= 0 && !Separate(e ? gpu.VRAMMap_BOBJ : gpu.VRAMMap_AOBJ, e ? 8 : 16))
-            return soft();
+        const u32 *map = e ? gpu.VRAMMap_BOBJ : gpu.VRAMMap_AOBJ;
+        const unsigned pages = e ? 8 : 16;
         const u32 mask = 1 << e;
         const bool mosaic = q.OBJMosaicSize[0] | q.OBJMosaicSize[1];
         bool update = ((s.disp ^ d) & 0x80708070) || !s.validObj || s.sizedMosaic != mosaic;
@@ -1438,14 +1565,14 @@ struct Mixer {
             memcpy(s.oam, oam, 1024);
             s.disp = d;
             s.sizedMosaic = mosaic;
-            s.supported = batch.Build(s.oam, d, mosaic);
+            s.supported = batch.Build(s.oam, d, mosaic, map, pages, captures.held);
             if (!s.supported) {
                 s.gpuObj = s.objTiles = false;
                 s.validObj = true;
                 return false;
             }
         } else
-            batch.Build(s.oam, s.disp, s.sizedMosaic);
+            batch.Build(s.oam, s.disp, s.sizedMosaic, map, pages, captures.held);
         glBindTexture(GL_TEXTURE_2D, s.textures[5]);
         const int height = e ? 256 : 512;
         const u8 *data = e ? gpu.VRAMFlat_BOBJ : gpu.VRAMFlat_AOBJ;
@@ -1454,12 +1581,22 @@ struct Mixer {
             last = height - 1;
         }
         if (first >= 0) {
-            Split(e ? gpu.VRAMMap_BOBJ : gpu.VRAMMap_AOBJ, first, last + 1, [&](unsigned from, unsigned to) {
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, from, 128, to - from, GL_RGBA, GL_UNSIGNED_BYTE,
-                                data + from * 512);
-                profile::sample.objBytes += 512 * (to - from);
-                profile::sample.tileRows += to - from;
-            });
+            // Without the rows of captures, see PrepareSprites()
+            const auto lacks = [&](int row) {
+                return (map[row / 32] & captures.held) && (row & 255) < int(Captures::Rows);
+            };
+            for (int from = first; from <= last;) {
+                int to = from + 1;
+                while (to <= last && lacks(to) == lacks(from))
+                    ++to;
+                if (!lacks(from)) {
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, from, 128, to - from, GL_RGBA, GL_UNSIGNED_BYTE,
+                                    data + from * 512);
+                    profile::sample.objBytes += 512 * (to - from);
+                    profile::sample.tileRows += to - from;
+                }
+                from = to;
+            }
         }
         if (!shown)
             s.reusable = false;
@@ -1469,6 +1606,8 @@ struct Mixer {
             for (const auto &kind : batch.covers)
                 for (const Area &a : kind)
                     s.touched.Add(a);
+            s.touched.Add(s.pictures.area);
+            s.touched.Add(batch.pictures.area);
         }
         {
             guard::Use use(guard::Sprites);
@@ -1477,6 +1616,7 @@ struct Mixer {
                 batch.Draw(s.cutoutFbo, height, batch.visible, batch.count - batch.visible);
         }
         memcpy(s.covers, batch.covers, sizeof(s.covers));
+        s.pictures = batch.pictures;
         s.solid = batch.solid;
         s.semi = batch.semi;
         s.validObj = s.gpuObj = s.objTiles = true;
@@ -1587,10 +1727,15 @@ struct Mixer {
                 m.oy &= range - 1;
             }
         }
+        const unsigned shown = layer & 15 & ~u32(bg3);
+        if (captures.held && shown)
+            Pictures(e, next, shown);
+        if ((layer & 16) && s.gpuObj)
+            next.picture[4] = s.pictures.bank + 1;
         if (s.to != y || !EqualWords(s.reg, next))
             Flush(e);
         // Changes wait until a layer shows tiles or extended palettes.
-        s.tiled = (layer & 15 & ~u32(bg3)) || (d & 0xc0000000);
+        s.tiled = shown || (d & 0xc0000000);
         if (s.tiled && (!s.known || (gpu.PendingLayers & (1u << e)))) {
             if (e)
                 Separate(gpu.VRAMMap_BBG, 8);
@@ -1604,11 +1749,7 @@ struct Mixer {
                 gpu.MakeVRAMFlat_AOBJExtPalCoherent(obj);
                 Colors(s, bg, obj);
                 auto dirty = gpu.VRAMDirty_ABG.DeriveState(gpu.VRAMMap_ABG, gpu);
-                Tiles(e, dirty, [&] {
-                    auto local = dirty;
-                    DropHeld(gpu.VRAMMap_ABG, local.Data, 32);
-                    gpu.MakeVRAMFlat_ABGCoherent(local);
-                });
+                Tiles(e, dirty, [&] { gpu.MakeVRAMFlat_ABGCoherent(dirty); });
             } else {
                 auto bg = gpu.VRAMDirty_BBGExtPal.DeriveState(gpu.VRAMMap_BBGExtPal, gpu);
                 auto obj = gpu.VRAMDirty_BOBJExtPal.DeriveState(&gpu.VRAMMap_BOBJExtPal, gpu);
@@ -1616,11 +1757,7 @@ struct Mixer {
                 gpu.MakeVRAMFlat_BOBJExtPalCoherent(obj);
                 Colors(s, bg, obj);
                 auto dirty = gpu.VRAMDirty_BBG.DeriveState(gpu.VRAMMap_BBG, gpu);
-                Tiles(e, dirty, [&] {
-                    auto local = dirty;
-                    DropHeld(gpu.VRAMMap_BBG, local.Data, 8);
-                    gpu.MakeVRAMFlat_BBGCoherent(local);
-                });
+                Tiles(e, dirty, [&] { gpu.MakeVRAMFlat_BBGCoherent(dirty); });
             }
             s.known = true;
         }
@@ -1660,71 +1797,42 @@ struct Mixer {
 std::unique_ptr<Mixer> mix;
 } // namespace
 
-// Sends every value of a channel through the shaders that a picture takes when
-// a game shows 3D on both screens, where a wrong bit gives a wrong hue.
-void CheckColors() {
-    layers::Program scene, bitmap;
-    Captures captures;
-    std::unique_ptr<u8[]> wanted(new (std::nothrow) u8[256 * 192 * 4]);
-    if (!wanted || !scene.Init(layers::Scene, false) || !bitmap.Init(layers::Bitmap16, false) || !captures.Init())
+// Logs which bytes the GPU does not store as they are, with and without the
+// margin of the shaders.
+void CheckBytes() {
+    static constexpr char source[] = "precision highp float;uniform float margin;void main(){"
+                                     "gl_FragColor=vec4(floor(gl_FragCoord.x))/255.+margin;}";
+    const GLuint program = guard::Link("bytes", vs, source, {"pos"});
+    if (!program)
         return;
-    const auto color = [](unsigned x, unsigned y, unsigned i) {
-        return (i == 0 ? x + y : i == 1 ? x + (x >> 6) * 21 + y * 5 : x * 3 + y) & 63;
-    };
-    const auto fill = [&](auto &&value) {
-        for (unsigned i = 0; i < 256 * 192 * 4; ++i)
-            wanted[i] = value(i / 4 % 256, i / 1024, i & 3);
-    };
-    GLuint textures[3], fbo;
-    glGenTextures(3, textures);
+    GLuint image, fbo;
+    glGenTextures(1, &image);
     glGenFramebuffers(1, &fbo);
-    InitTexture(textures[1], 256, 192);
-    InitTexture(textures[2], 128, 256);
-    InitTexture(textures[0], 256, 192);
-    fill([&](unsigned x, unsigned y, unsigned i) { return i == 3 ? 255 : (color(x, y, i) * 255 + 31) / 63; });
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, wanted.get());
+    InitTexture(image, 256, 192);
+    gpu_stats::Bind(fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image, 0);
+    glViewport(0, 0, 256, 192);
+    glDisable(GL_DITHER);
+    glUseProgram(program);
     static constexpr float rect[] = {-1, -1, 1, -1, -1, 1, 1, 1};
-    const auto draw = [&](const layers::Program &p) {
-        gpu_stats::Bind(fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
-        glViewport(0, 0, 256, 192);
-        glUniform4f(p.tone, 1, 0, 0, 0);
-        glUniform4f(p.part, 1, 0, 0, 0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, rect);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, rect);
+    for (int k = 0; k < 4; ++k) {
+        static constexpr int margins[] = {0, 10, 5, 20}; // in 1/10000
+        glUniform1f(glGetUniformLocation(program, "margin"), margins[k] / 10000.f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    };
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D, textures[0]);
-    glActiveTexture(GL_TEXTURE0);
-    glUseProgram(scene.name);
-    glUniform4f(scene.map, 2, 0, 0, 0);
-    draw(scene);
-    fill(color);
-    guard::Colors("layer", wanted.get(), 256, 192, 3, 0);
-
-    captures.Pack(0, textures[1], 0, Captures::Rows);
-    for (unsigned y = 0; y < 192; ++y)
-        for (unsigned x = 0; x < 256; ++x) {
-            const unsigned c = color(x, y, 0) >> 1 | color(x, y, 1) >> 1 << 5 | color(x, y, 2) >> 1 << 10 | 0x8000;
-            wanted[512 * y + 2 * x] = c;
-            wanted[512 * y + 2 * x + 1] = c >> 8;
-        }
-    guard::Colors("capture", wanted.get(), 128, 192, 4, 0);
-
-    glBindTexture(GL_TEXTURE_2D, textures[2]);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 128, 192);
-    glUseProgram(bitmap.name);
-    glUniform4f(bitmap.map, 0, 0, 0, 2);
-    glUniform2f(bitmap.bounds, 256, 256);
-    glUniform4f(bitmap.origin, 0, 0, 1, 0);
-    glUniform2f(bitmap.scroll, 0, 1);
-    glUniform1f(bitmap.pitch, 1.f / 256);
-    draw(bitmap);
-    fill([&](unsigned x, unsigned y, unsigned i) { return color(x, y, i) & 62; });
-    guard::Colors("bitmap", wanted.get(), 256, 192, 3, 0);
+        u8 found[1024]{};
+        glReadPixels(0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, found);
+        char text[200]{};
+        int length = 0, wrong = 0;
+        for (int i = 0; i < 256; ++i)
+            if (const int v = found[4 * i + 1]; v != i && ++wrong && length < 160)
+                length += snprintf(text + length, sizeof(text) - length, " %d>%d", i, v);
+        guard::Log("bytes margin=%d wrong=%d%s", margins[k], wrong, text);
+    }
     gpu_stats::Bind(0);
     glDeleteFramebuffers(1, &fbo);
-    glDeleteTextures(3, textures);
+    glDeleteTextures(1, &image);
+    glDeleteProgram(program);
 }
 
 bool Start(GPU &gpu) {
@@ -1760,6 +1868,10 @@ void Begin() {
         s.from = s.to = 0;
         memset(s.rendered, 0, sizeof(s.rendered));
     }
+}
+void PrepareSprites(unsigned e) {
+    if (mix && mix->captures.held)
+        mix->PrepareSprites(e);
 }
 bool Sprites(unsigned e, int first, int last) {
     return mix && mix->Sprites(e, first, last);

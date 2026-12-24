@@ -1105,6 +1105,7 @@ void SoftRenderer2D::DrawSprites(u32 line)
 
 #ifdef __SYMBIAN32__
     const u32 mask = 4u << GPU2D.Num;
+    belle::compose::PrepareSprites(GPU2D.Num);
     // Changes of object tiles wait until objects are shown. Games that show a
     // picture on each screen in turn also move the banks in turn.
     const bool dirty = (GPU.PendingLayers & mask) && GPU2D.OBJEnable;

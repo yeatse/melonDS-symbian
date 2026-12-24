@@ -97,5 +97,7 @@ one 64 KB. Layout alone moves them by a few percent between builds.
   compressed textures) cost ten times as much until each has a fast path. Try
   other games early.
 - A scene whose memory and picture never change is frozen, not cheap.
+- Never change a texture or buffer that the GPU still reads. A few small textures
+  added to a page in use stopped a menu for half a second.
 - Vertices in GL buffers instead of plain memory took the first town from 180 ms
   of drawing per frame to about 3.

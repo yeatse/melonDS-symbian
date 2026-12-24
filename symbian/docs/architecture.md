@@ -122,9 +122,9 @@ batch. `layers.h` has a small shader for each kind of layer, and one with
 windows, mosaic and extended palettes. `Mixer::Compose` draws from back to
 front. The alpha of the target tells whether a pixel is a second target for
 blending, so blending and brightness run in hardware. Layers under an opaque
-one are left out, and an unchanged screen is reused. An `Area` limits object
-passes to what the objects cover. If only objects changed, only the places where
-they were and are now are composed again.
+one are left out, and an unchanged screen is reused. An `Area`
+(one bit per tile) limits object passes to what the objects cover. If only
+objects changed, only the tiles where they were and are now are composed again.
 
 Memory of layers and objects that are off is not looked at. A game with 3D on
 both screens moves the same banks in turn, and would upload everything again in
@@ -136,8 +136,18 @@ by line on the CPU, as upstream does.
 
 Display capture stays on the GPU in two cases: engine A blended with the bank
 it shows (motion trails), and a full-screen capture that the other engine shows
-(3D on both screens). The bank returns to memory when a CPU, a remapping or
-another kind of capture needs it (`ReleaseCapture`).
+(3D on both screens). The capture stays a texture of colors, and a bitmap layer
+or a bitmap of objects that shows the whole bank draws it as a picture. The bank
+returns to memory when a CPU, a remapping, another kind of capture or a layer
+that reads it in another way needs it (`ReleaseCapture`). Bytes that a shader
+packs are not reliable on the phone, so captures never become tiles there.
+
+### Resources in use
+
+If a texture or buffer changes while the GPU still reads it, the driver waits or
+copies all of it. Pages of the atlas, the buffer of meshes and the picture of
+the keys therefore have two or three copies. A change goes to one that the GPU
+is done with, and the others catch up when it is their turn.
 
 ## Sound
 

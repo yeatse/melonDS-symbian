@@ -9,6 +9,8 @@
 // fails, its source and all that is known about it go to badshader.txt and the
 // process ends on the spot. A journal on disk names a shader or GPU stage before
 // its first use, so that the log also explains a phone that hung.
+// Without MELONDS_DIAGNOSTICS there are no files and no trials, only the end of
+// the process if the driver refuses a shader.
 namespace belle::guard {
 enum Stage : unsigned {
     Present,
@@ -20,9 +22,6 @@ enum Stage : unsigned {
     Capture,  // display capture that the other screen shows
     Count
 };
-// Opens the journal and the log in the melonds folder. Call once per process.
-void Open();
-void Close();
 // Blend states a shader is used with. The GPU blends in the shader, so each of
 // them can be the one that does not fit.
 enum Blending : unsigned { Opaque, Associated, Layers, Weighted };
@@ -31,6 +30,9 @@ enum Blending : unsigned { Opaque, Associated, Layers, Weighted };
 // it now or did so in an earlier run.
 unsigned Link(const char *title, const char *vertex, const char *fragment,
               std::initializer_list<const char *> attributes, Blending blending = Opaque);
+// Opens the journal and the log in the melonds folder. Call once per process.
+void Open();
+void Close();
 // While one of these exists, Link only tries what the journal does not know and
 // returns 0.
 struct Proving {
@@ -39,22 +41,17 @@ struct Proving {
 };
 // No shader has been tried on this phone.
 bool Fresh();
-// Some shader was tried in this run, as on the first start of a version.
-bool Tried();
-// Any GL error since startup. Nothing may be submitted once this is set.
-bool Lost();
 // Bracket the GL work of one stage. Outside a trial neither does anything
 // except count the use.
 void Begin(Stage stage);
 void End(Stage stage);
-// Cheap periodic check, called once per presented frame.
-void Frame();
-// Compares the corner of the current framebuffer with what it should hold and
-// logs the differences of each channel. The low bits given by the shift may differ.
-void Colors(const char *title, const melonDS::u8 *wanted, unsigned w, unsigned h, unsigned channels, unsigned shift);
 void Log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // Identify the driver and measure the basic costs which an emulator hides.
 void Describe();
+// Any GL error since startup. Nothing may be submitted once this is set.
+bool Lost();
+// Cheap periodic check, called once per presented frame.
+void Frame();
 
 struct Use {
     Stage stage;

@@ -5,7 +5,9 @@
 #include "profile.h"
 #include "../video/guard.h"
 #include <e32debug.h>
+#include <algorithm>
 #include <cstdio>
+#include <iterator>
 
 namespace belle {
 // Turns the counters of profile::sample into log lines and perf.csv.
@@ -14,6 +16,13 @@ class Report {
     RFile csv;
     bool file = false, speed = false;
     TInt64 start = 0;
+    // The first frames of each period that took much longer than others
+    struct Slow {
+        u32 frame, total;
+        profile::Sample sample;
+    } slow[6];
+    u32 slowCount = 0, began = 0;
+    profile::Sample before;
 
     static TInt64 Now() {
         TTime time;
@@ -80,6 +89,7 @@ public:
     // After a pause
     void Restart() {
         start = Now();
+        slowCount = 0;
         profile::sample = {};
     }
     void Frame(u32 frame, bool last) {
@@ -92,6 +102,24 @@ public:
             Detailed(frame, elapsed);
         Restart();
     }
+    void Begin() {
+        began = profile::Clock();
+        before = profile::sample;
+    }
+    void End(u32 frame) {
+        const u32 total = profile::Clock() - began;
+        if (total < 25000)
+            return;
+        if (slowCount < std::size(slow)) {
+            Slow &s = slow[slowCount] = {frame, total, profile::sample};
+            // Every member is a counter.
+            auto *to = reinterpret_cast<profile::Counter *>(&s.sample);
+            const auto *from = reinterpret_cast<const profile::Counter *>(&before);
+            for (u32 i = 0; i < sizeof(s.sample) / sizeof(*to); ++i)
+                to[i] -= from[i];
+        }
+        ++slowCount;
+    }
     // One line of log.txt every two seconds, in microseconds per frame.
     // Returns whether it wrote one.
     bool Brief(u32 frame, int fps, u32 misses) {
@@ -100,11 +128,21 @@ public:
         const auto &p = profile::sample;
         const u32 n = std::max<u32>(1, p.frames);
         guard::Log("f=%u fps10=%d core=%u line=%u raster=%u read=%u present=%u swap=%u "
-                   "pcm=%u gl=%u draws=%u batches=%u cpu=%u reads=%u rom=%u verts=%u tex=%u texkb=%u geo=%u vbo=%u up=%u area=%u",
+                   "pcm=%u gl=%u draws=%u batches=%u cpu=%u reads=%u rom=%u verts=%u tex=%u texkb=%u geo=%u vbo=%u mix=%u up=%u area=%u",
                    frame, fps, p.core / n, p.lines * 32 / n, p.raster / n, p.readback / n, p.present / n,
                    p.swap / n, p.pcm / n, p.glFrames, p.draws, p.batches, p.cpuLines, p.reads, misses,
-                   p.vertices, p.uploads, p.texBytes >> 10, p.geometry / n, p.vertexUpload / n,
+                   p.vertices, p.uploads, p.texBytes >> 10, p.geometry / n, p.vertexUpload / n, p.mix / n,
                    u32(p.bgBytes + p.objBytes) >> 10, u32(p.area) / (256 * 192 / 100) / n);
+        for (u32 i = 0; i < std::min<u32>(slowCount, std::size(slow)); ++i) {
+            const auto &s = slow[i].sample;
+            guard::Log("slow f=%u of %u total=%u core=%u raster=%u geo=%u vbo=%u mix=%u present=%u swap=%u draws=%u "
+                       "batches=%u tex=%u texkb=%u up=%u aux=%u pad=%u reads=%u area=%u",
+                       slow[i].frame, slowCount, slow[i].total, s.core, s.raster, s.geometry, s.vertexUpload, s.mix,
+                       s.present, s.swap, s.draws, s.batches, s.uploads, s.texBytes >> 10,
+                       u32(s.bgBytes + s.objBytes) >> 10, s.auxBytes >> 10, s.padBytes >> 10, s.reads,
+                       s.area / (256 * 192 / 100));
+        }
+        slowCount = 0;
         profile::sample = {};
         return true;
     }

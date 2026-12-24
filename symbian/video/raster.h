@@ -9,7 +9,6 @@ namespace belle::raster {
 bool Start(melonDS::GPU &gpu);
 // Tries the shaders on a new phone, see guard.h.
 void Prove();
-void CheckColors(); // logs which colors the GPU gets wrong
 void Stop();
 void StartTimer();
 void EndTimer();

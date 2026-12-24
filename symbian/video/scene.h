@@ -237,49 +237,6 @@ struct Scene {
                meshToon.Init("mesh-toon", meshVS, "#define TOON\n" + texel + sceneFS) &
                meshAttr.Init("mesh-attributes", meshVS, texel + attrFS);
     }
-    // Every value of a channel in a texture on a white polygon, see compose.cpp
-    void CheckColors() {
-        std::unique_ptr<u8[]> wanted(new (std::nothrow) u8[64 * 64 * 4]);
-        if (!wanted || !plain.Init("scene", sceneVS, std::string(texelFS) + sceneFS))
-            return;
-        for (unsigned i = 0; i < 64 * 64 * 4; ++i) {
-            const unsigned x = i / 4 % 64, y = i / 256;
-            wanted[i] = (i & 3) == 3 ? 31 : (i & 3) == 0 ? x : (i & 3) == 1 ? x ^ y : 63 - x;
-        }
-        GLuint image[2], fbo;
-        glGenTextures(2, image);
-        for (GLuint id : image) {
-            glBindTexture(GL_TEXTURE_2D, id);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            const bool target = id == image[0];
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target ? 256 : 64, target ? 192 : 64, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                         target ? nullptr : wanted.get());
-        }
-        glGenFramebuffers(1, &fbo);
-        gpu_stats::Bind(fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image[0], 0);
-        glViewport(0, 0, 256, 192);
-        glUseProgram(plain.name);
-        glUniform1i(glGetUniformLocation(plain.name, "tex"), 0);
-        glUniform2f(glGetUniformLocation(plain.name, "scale"), 1.f / 64, 1.f / 64);
-        static constexpr float corner[] = {0, 0, 0, 0, 64, 0, 1024, 0, 0, 64, 0, 1024, 64, 64, 1024, 1024};
-        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, corner);
-        glVertexAttrib4f(1, .5f, 1, 0, 0);   // depth
-        glVertexAttrib4f(2, 63, 63, 63, 31); // color
-        glVertexAttrib4f(3, 0, 0, 8, 8);     // place
-        glVertexAttrib4f(4, 0, 0, 0, 0);     // info
-        glVertexAttrib4f(5, 0, 0, 0, 0);     // wrap
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        for (unsigned i = 0; i < 64 * 64 * 4; ++i)
-            wanted[i] = (i & 3) == 3 ? 255 : (wanted[i] * 255 + 31) / 63;
-        guard::Colors("polygon", wanted.get(), 64, 64, 3, 2);
-        gpu_stats::Bind(0);
-        glDeleteFramebuffers(1, &fbo);
-        glDeleteTextures(2, image);
-    }
     bool Init(GLuint depth) {
         if (!Programs())
             return false;
@@ -602,7 +559,7 @@ struct Scene {
             begin(p);
             const auto &at = atlas.pages[n];
             if (page != n) {
-                glBindTexture(GL_TEXTURE_2D, at.name);
+                glBindTexture(GL_TEXTURE_2D, atlas.Use(n));
                 page = n;
             }
             const u32 size = at.w << 16 | at.h;

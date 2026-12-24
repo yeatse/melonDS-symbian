@@ -17,19 +17,21 @@
 namespace belle::guard {
 using namespace melonDS;
 namespace {
+constexpr unsigned Interval = 64;
+bool lost;
+unsigned frames;
 // Bump when a stage changes enough to deserve another trial on the phone.
 constexpr char Header[] = "melonds-gpu 2\n";
 constexpr const char *names[Count] = {"present",  "mixer",     "sprites", "readback",
                                       "triangles", "feedback", "capture"};
 // Ask twice: drivers may defer part of the first draw's allocations.
-constexpr unsigned Trial = 2, Interval = 64;
+constexpr unsigned Trial = 2;
 RFs fs;
 RFile journal, log;
-bool hasJournal, hasLog, lost;
+bool hasJournal, hasLog;
 enum State : u8 { Unknown, Started, Good, Failed };
 State state[Count];
 u8 uses[Count];
-unsigned frames;
 // Shaders by title and a hash of their source, so that a changed one gets
 // another trial.
 struct Shader {
@@ -38,7 +40,7 @@ struct Shader {
     bool hung;
 } shaders[96];
 unsigned shaderCount;
-bool proving, tried;
+bool proving;
 constexpr TInt JournalSize = 16 * 1024;
 
 void Append(RFile &file, const char *text) {
@@ -125,29 +127,6 @@ void Log(const char *format, ...) {
     Append(log, line);
 }
 
-void Colors(const char *title, const u8 *wanted, unsigned w, unsigned h, unsigned channels, unsigned shift) {
-    std::unique_ptr<u8[]> found(new (std::nothrow) u8[4 * w * h]);
-    if (!found)
-        return;
-    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, found.get());
-    unsigned less[4]{}, more[4]{};
-    int first = -1;
-    for (unsigned i = 0; i < 4 * w * h; ++i) {
-        const int d = (found[i] >> shift) - (wanted[i] >> shift);
-        if (!d || (i & 3) >= channels)
-            continue;
-        ++(d < 0 ? less : more)[i & 3];
-        if (first < 0)
-            first = i & ~3;
-    }
-    if (first < 0)
-        return Log("colors %s right", title);
-    const u8 *a = found.get() + first, *b = wanted + first;
-    Log("colors %s of %u: less %u %u %u %u more %u %u %u %u, first %u,%u: %u %u %u %u not %u %u %u %u", title, w * h,
-        less[0], less[1], less[2], less[3], more[0], more[1], more[2], more[3], first / 4 % w, first / 4 / w, a[0], a[1],
-        a[2], a[3], b[0], b[1], b[2], b[3]);
-}
-
 void Open() {
     if (fs.Connect() != KErrNone)
         return;
@@ -199,8 +178,6 @@ void Close() {
     Log("exit");
 }
 
-bool Lost() { return lost; }
-
 void Begin(Stage stage) {
     if (uses[stage] >= Trial || state[stage] == Good || state[stage] == Started)
         return;
@@ -229,6 +206,8 @@ void End(Stage stage) {
         Log("GPU stage %s good, f=%u", names[stage], unsigned(profile::frame));
     }
 }
+
+bool Lost() { return lost; }
 void Frame() {
     // Asking for the error waits for the queued work, so do it rarely.
     if (++frames % Interval)
@@ -456,7 +435,6 @@ void Save(const char *name, const char *reason, const char *vertex, const char *
 
 Proving::Proving() { proving = true; }
 Proving::~Proving() { proving = false; }
-bool Tried() { return tried; }
 bool Fresh() {
     for (unsigned i = 0; i < shaderCount; ++i)
         if (shaders[i].state != Unknown)
@@ -487,7 +465,6 @@ unsigned Link(const char *title, const char *vertex, const char *fragment,
     if (proving && entry->state == Good)
         return 0;
     const bool trial = entry->state != Good;
-    tried |= trial;
     if (trial)
         Record("begin", name);
     const u32 t = profile::Clock();

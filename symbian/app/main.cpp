@@ -272,6 +272,7 @@ TInt run(RFs &fs, Display &display, const TDesC &path, bool &again) {
             ds->ReleaseScreen();
         profile::frame = frame + 1;
         profile::linePhase = frame & 31;
+        report.Begin();
         raster::StartTimer();
         u32 lines;
         {
@@ -308,6 +309,7 @@ TInt run(RFs &fs, Display &display, const TDesC &path, bool &again) {
         }
         raster::EndTimer();
         ++frame;
+        report.End(frame);
         if ((err = bench.Done(*ds, frame)))
             return err;
         const bool finished = replay && frame == trace.count;
@@ -378,10 +380,7 @@ int main() {
         belle::raster::Prove();
         belle::compose::Prove();
     }
-    if (belle::guard::Tried()) {
-        belle::raster::CheckColors();
-        belle::compose::CheckColors();
-    }
+    belle::compose::CheckBytes();
     TEntry trace;
     const bool regression = fs.Entry(belle::paths::Private(belle::ReplayName), trace) == KErrNone;
     if (!regression)
