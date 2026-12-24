@@ -8,8 +8,7 @@
 2. Install `melonds.sisx` on any drive. The package is not signed, so the phone
    has to accept unsigned packages. Its UID is `0xE23D5408`, and it asks for the
    `UserEnvironment` capability because of the microphone.
-3. Open melonDS. The first start of a new version takes a few seconds longer,
-   because every shader is tried once (see [Problems](#problems)).
+3. Open melonDS.
 
 The library puts the games you saved last at the top and rescans the folders
 when you return to the program. The cross in the upper right corner exits.
@@ -29,18 +28,19 @@ of the cartridge. Nothing is downloaded.
 ## Playing
 
 In portrait the upper screen fills the width (360×270). The touch screen below
-it has 288×216 pixels, and the last 154 rows are keys. In landscape one screen
+it has 288×216 pixels, with L and R in the margins beside it. The other keys
+fill the last 154 rows. In landscape one screen
 fills the height in the middle (480×360), the other is a small picture in the
 top right corner, and the translucent keys lie over both. The top of the phone
 points left. The menu switches between the two; the picture does not follow the
 sensor.
 
-- Tap the upper screen, or the small one in landscape, to swap the sizes of the
-  screens. Each game remembers it. In landscape the touch screen only takes the
-  stylus while it is the large one.
+- In landscape, tap the small screen to swap both. Each game remembers it. The
+  touch screen only takes the stylus while it is the large one.
 - Where a finger lands decides whether it is the stylus or a key, so a stroke
   that leaves the touch screen does not press anything.
-- The gap between two of A, B, X and Y presses both. The direction pad has diagonals.
+- The gap between two of A, B, X and Y presses both. The direction pad has
+  diagonals, and a thumb that landed on it keeps steering when it slides off.
 - The call key opens the menu: continue, turn the picture, show the frame rate,
   back to the library. A tap outside the menu continues as well.
 - The volume keys set the volume of the game in 10 steps.

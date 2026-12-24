@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <memory>
+#include "pad.h"
 #include "ui.h"
 #include "symbian/api/display/window_surface.h"
 #include "symbian/api/display/gles_window_context.h"
@@ -14,7 +15,7 @@ struct Input {
     unsigned buttons = 0;
     int x = -1, y = -1;
     bool menu = false; // the menu key was pressed
-    bool swap = false; // the upper screen was tapped
+    bool swap = false; // the small screen was tapped, in landscape
     // Library and menu: the first finger in window coordinates. A quick tap
     // may begin and end in the same poll.
     struct {
@@ -38,7 +39,7 @@ class Display {
     bool Draw(void *top, void *bottom, const Input &input, int fps);
     void ResetInput();
     void Turn(bool toLandscape);
-    bool swapped = false; // the lower screen is the large one
+    bool swapped = false; // the lower screen is the large one, in landscape
 
     // Pages are drawn from sprites between Begin and End. Everything is
     // opaque; gain darkens towards the black background.
@@ -51,24 +52,28 @@ class Display {
 
   private:
     struct Contact {
-        enum { Up, Stylus, Keys, Upper, Ignored } kind = Up;
+        enum { Up, Stylus, Keys, Small, Ignored } kind = Up;
         unsigned buttons = 0;
         int x = -1, y = -1;
+        bool cross = false; // landed on the direction pad
     };
     std::array<Contact, 10> fingers{};
     int first = -1; // the finger that pages follow
     unsigned keys = 0;
     std::unique_ptr<display::WindowSurface> window;
     std::unique_ptr<display::GlesWindowContext> context;
-    unsigned textures[3]{}, screens[2]{}, game = 0, plain = 0;
+    // Both screens, then the pad twice: a key changes the picture that is not
+    // shown, as the driver would wait for the GPU otherwise.
+    unsigned textures[4]{}, shownPad = 2, screens[2]{}, game = 0, plain = 0;
     int width = 0, height = 0, scale = -1, gameGain = -1, plainGain = -1;
     const void *previous[2]{};
+    pad::Patch padChange; // what the hidden pad lacks
     bool stale = true, landscape = false;
     int built = -1; // orientation of the pad texture
     bool Resize();
     void Prepare();
     void ClearInput();
-    void Quad(float x, float y, float w, float h, float u0 = 0, float u1 = 1);
+    void Quad(float x, float y, float w, float h, float u0 = 0, float u1 = 1, float v0 = 0, float v1 = 1);
     void Screens(float gain);
 };
 } // namespace belle

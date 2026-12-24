@@ -33,9 +33,14 @@ struct Patch {
 };
 void Build(bool landscape);
 // Draws a state over the previous one and returns the smallest box around
-// all changes, or the whole pad.
-Patch Update(const State &state, bool all);
+// all changes and the box given, or the whole pad. Without any change there
+// is no data.
+Patch Update(const State &state, bool all, const Patch &more = {});
 unsigned Hit(int x, int y);
+// Whether a finger lands on the direction pad, and what it means there. It keeps
+// steering when it slides off, so the position may be anywhere.
+bool OnCross(int x, int y);
+unsigned Directions(int x, int y);
 // Whether a finger that lands here means a key and not the picture below it
 bool Owns(int x, int y);
 void Meter(ui::Canvas &canvas, int cx, int cy, int volume);

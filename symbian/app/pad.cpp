@@ -22,11 +22,11 @@ struct Plan {
     Key keys[8];
 };
 constexpr Plan plans[2] = {
-    {66, 96, 55, 19, 180, 18,
-     {{326, 95, 48, 48, A, u"A", 0}, {291, 130, 48, 48, B, u"B", 0},
-      {291, 60, 48, 48, X, u"X", 0}, {256, 95, 48, 48, Y, u"Y", 0},
-      {58, 18, 96, 30, L, u"L", 0}, {302, 18, 96, 30, R, u"R", 0},
-      {150, 137, 54, 26, Select, u"SELECT", 11}, {210, 137, 54, 26, Start, u"START", 11}}},
+    {76, 293, 73, 25, 180, 238,
+     {{329, 293, 57, 57, A, u"A", 0}, {284, 338, 57, 57, B, u"B", 0},
+      {284, 248, 57, 57, X, u"X", 0}, {239, 293, 57, 57, Y, u"Y", 0},
+      {17, 132, 30, 164, L, u"L", 0}, {343, 132, 30, 164, R, u"R", 0},
+      {180, 322, 56, 28, Select, u"SELECT", 11}, {180, 354, 56, 28, Start, u"START", 11}}},
     // Landscape: left panel, then right panel
     {84, 216, 62, 21, 36, 18,
      {{308, 226, 52, 52, A, u"A", 0}, {268, 266, 52, 52, B, u"B", 0},
@@ -99,7 +99,7 @@ void key(Canvas &c, const Key &k, bool down) {
     for (int y = k.y - k.h / 2 - 2; y < k.y + k.h / 2 + 2; ++y)
         for (int x = k.x - k.w / 2 - 2; x < k.x + k.w / 2 + 2; ++x) {
             const float px = x + .5f - k.x, py = y + .5f - k.y;
-            outline(c, x, y, box(px, py, w, h, h), down);
+            outline(c, x, y, box(px, py, w, h, std::min(w, h)), down);
             if (!k.size) glyph(c, x, y, letter(*k.label, px, py), down);
         }
     // Capitals are about 0.7 of the font size
@@ -160,7 +160,7 @@ void Build(bool landscape) {
     current = {};
 }
 
-Patch Update(const State &state, bool all) {
+Patch Update(const State &state, bool all, const Patch &more) {
     const unsigned changed = state.buttons ^ current.buttons;
     Box box;
     for (const auto &k : plan->keys)
@@ -195,6 +195,7 @@ Patch Update(const State &state, bool all) {
     current = state;
     if (all) return {0, 0, shown.w, shown.h, shown.pixels.data()};
     if (box.l >= box.r) return {};
+    if (more.data) box.Add(more.x, more.y, more.w, more.h);
     // GLES 2 uploads tightly packed rows only
     auto *out = patch.pixels.data();
     for (int y = box.t; y < box.b; ++y) out = std::copy(shown.Row(y) + box.l, shown.Row(y) + box.r, out);
@@ -209,23 +210,27 @@ bool Owns(int x, int y) {
     return false;
 }
 
+bool OnCross(int x, int y) {
+    const int reach = plan->arm + 8;
+    return std::abs(x - plan->crossX) <= reach && std::abs(y - plan->crossY) <= reach;
+}
+
+unsigned Directions(int x, int y) {
+    const int dx = x - plan->crossX, dy = y - plan->crossY;
+    unsigned result = 0;
+    if (std::abs(dx) > 8 && std::abs(dx) * 2 >= std::abs(dy)) result |= dx < 0 ? Left : Right;
+    if (std::abs(dy) > 8 && std::abs(dy) * 2 >= std::abs(dx)) result |= dy < 0 ? Up : Down;
+    return result;
+}
+
 unsigned Hit(int x, int y) {
-    if (x < plan->crossX + plan->arm + 5 && y <= plan->crossY + plan->arm + 5 && y >= plan->crossY - plan->arm - 5) {
-        const int dx = x - plan->crossX, dy = y - plan->crossY;
-        unsigned result = 0;
-        if (std::abs(dx) > 8 && std::abs(dx) * 2 >= std::abs(dy)) result |= dx < 0 ? Left : Right;
-        if (std::abs(dy) > 8 && std::abs(dy) * 2 >= std::abs(dx)) result |= dy < 0 ? Up : Down;
-        return result;
-    }
-    // The gap between two of A, B, X and Y presses both: many games want
-    // one held for running while the same thumb taps the other.
-    int first = 1 << 30, second = first;
+    // The nearest key, also if the finger is a little beside it. The gap between
+    // two of A, B, X and Y presses both: many games want one held for running
+    // while the same thumb taps the other.
+    float first = 16, second = first;
     unsigned nearest = 0, next = 0;
     for (const auto &k : plan->keys) {
-        const int dx = std::abs(x - k.x), dy = std::abs(y - k.y);
-        if (dx > k.w / 2 + 12 || dy > k.h / 2 + 12) continue;
-        const int ex = std::max(0, dx - k.w / 2 + k.h / 2), d = k.w > k.h ? ex * ex + dy * dy
-                                                                        : dx * dx + dy * dy;
+        const float r = std::min(k.w, k.h) / 2.f, d = box(x - k.x, y - k.y, k.w / 2.f, k.h / 2.f, r);
         if (d < first) {
             second = first;
             next = nearest;
@@ -237,9 +242,7 @@ unsigned Hit(int x, int y) {
         }
     }
     constexpr unsigned face = A | B | X | Y;
-    const int edge = plan->keys[0].w / 2 - 1;
-    if ((nearest & face) && (next & face) && first > edge * edge && second < (edge + 8) * (edge + 8))
-        return nearest | next;
+    if ((nearest & face) && (next & face) && first > -1 && second < 7) return nearest | next;
     return nearest;
 }
 } // namespace belle::pad

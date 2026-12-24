@@ -21,21 +21,26 @@ struct Rect {
 constexpr Point Size(bool landscape) {
     return landscape ? Point{Height, Width} : Point{Width, Height};
 }
-// One screen is large and the other small. Portrait keeps 154 rows below them
-// for the keys. In landscape the large one fills the height in the middle, the
-// other is a picture in the top right corner, and the keys lie over both.
+// Portrait has the large upper screen, the small lower one, and 154 rows below
+// them for the keys, 21 mm on the 808. In landscape the large screen fills the
+// height in the middle, the other is a picture in the top right corner, and the
+// keys lie over both. Only landscape can swap them.
 constexpr Rect Screen(bool lower, bool landscape, bool swapped) {
-    const bool large = lower == swapped;
-    if (landscape) return large ? Rect{80, 0, 480, 360} : Rect{504, 6, 128, 96};
-    return large ? Rect{0, lower ? 216 : 0, 360, 270} : Rect{36, lower ? 270 : 0, 288, 216};
+    if (landscape) return lower == swapped ? Rect{80, 0, 480, 360} : Rect{504, 6, 128, 96};
+    return lower ? Rect{36, 270, 288, 216} : Rect{0, 0, 360, 270};
 }
-constexpr int PadY = 486, Strip = 176;
-// The pad is one picture. In landscape its halves go to the two sides.
+// The pad is one picture. In landscape its halves go to the two sides. In
+// portrait it starts with the margins beside the lower screen, which hold L and
+// R, so that the other keys get all of the space at the bottom.
+constexpr int PadTop = 270, PadY = 486, Margin = 36, Strip = 176;
 constexpr Point PadSize(bool landscape) {
-    return landscape ? Point{Strip * 2, Width} : Point{Width, Height - PadY};
+    return landscape ? Point{Strip * 2, Width} : Point{Width, Height - PadTop};
 }
 constexpr Point OnPad(int x, int y, bool landscape) {
-    if (!landscape) return y >= PadY ? Point{x, y - PadY} : Point{-1, -1};
+    if (!landscape) {
+        const bool margin = y >= PadTop && (x < Margin - 3 || x >= Width - Margin + 3);
+        return y >= PadY || margin ? Point{x, y - PadTop} : Point{-1, -1};
+    }
     return x < Strip ? Point{x, y} : x >= Height - Strip ? Point{x - Height + Strip * 2, y} : Point{-1, -1};
 }
 // The surface is portrait, except that some Belle configurations keep a

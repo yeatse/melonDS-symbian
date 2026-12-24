@@ -230,7 +230,7 @@ bool Display::Poll(Input &input) {
                 break;
             }
             if (e.kind == Kind::kPointerUp) {
-                input.swap |= f.kind == Contact::Upper;
+                input.swap |= f.kind == Contact::Small;
                 f = {};
                 break;
             }
@@ -238,36 +238,35 @@ bool Display::Poll(Input &input) {
                 break;
             // Where a finger lands decides what it is until it lifts. A
             // stroke that leaves the touch screen must not press a key.
-            // There is some room beside the screen for a thumb at its edge.
             const auto stylus = layout::Screen(true, landscape, swapped);
             const auto key = layout::OnPad(x, y, landscape);
             if (down) {
-                const auto upper = layout::Screen(false, landscape, swapped);
                 if (landscape) {
                     // A tap on the small screen swaps both. Beside the large
                     // one everything belongs to the keys.
-                    const auto &small = swapped ? upper : stylus, &large = swapped ? stylus : upper;
-                    f = {small.Contains(x, y)                                            ? Contact::Upper
+                    const auto small = layout::Screen(!swapped, true, swapped);
+                    const auto large = layout::Screen(swapped, true, swapped);
+                    f = {small.Contains(x, y)                                            ? Contact::Small
                          : key.x >= 0 && (!large.Contains(x, y) || pad::Owns(key.x, key.y)) ? Contact::Keys
                          : swapped                                                       ? Contact::Stylus
                                                                                          : Contact::Ignored};
                 } else
-                    f = {key.x >= 0 ? Contact::Keys
-                         : y >= stylus.y && x >= stylus.x - 16 && x < stylus.x + stylus.w + 16
-                             ? Contact::Stylus
-                         : upper.Contains(x, y) ? Contact::Upper
-                                                : Contact::Ignored};
+                    f = {key.x >= 0 ? Contact::Keys : y >= stylus.y ? Contact::Stylus : Contact::Ignored};
                 f.x = x;
                 f.y = y;
+                f.cross = f.kind == Contact::Keys && pad::OnCross(key.x, key.y);
             }
             if (f.kind == Contact::Stylus) {
                 const auto at = stylus.Stylus(x, y);
                 f.x = at.x;
                 f.y = at.y;
             } else if (f.kind == Contact::Keys) {
-                // A thumb that leaves the keys lets go of them
-                f.buttons = key.x >= 0 ? pad::Hit(key.x, key.y) : 0;
-            } else if (f.kind == Contact::Upper && std::abs(x - f.x) + std::abs(y - f.y) > 16) {
+                // A thumb that leaves the keys lets go of them, except for the
+                // directions. The pad has those at the same place either way.
+                f.buttons = f.cross     ? pad::Directions(x, landscape ? y : y - layout::PadTop)
+                            : key.x >= 0 ? pad::Hit(key.x, key.y)
+                                         : 0;
+            } else if (f.kind == Contact::Small && std::abs(x - f.x) + std::abs(y - f.y) > 16) {
                 f = {Contact::Ignored}; // not a tap
             }
             // Preserve even a tap that ended between two emulated frames.
@@ -285,11 +284,11 @@ bool Display::Poll(Input &input) {
     return true;
 }
 
-void Display::Quad(float left, float top, float w, float h, float u0, float u1) {
+void Display::Quad(float left, float top, float w, float h, float u0, float u1, float v0, float v1) {
     const auto size = layout::Size(landscape);
     const float x = left * 2 / size.x - 1, y = 1 - top * 2 / size.y;
     const float r = x + w * 2 / size.x, b = y - h * 2 / size.y;
-    float v[] = {x, y, u0, 0, r, y, u1, 0, x, b, u0, 1, r, b, u1, 1};
+    float v[] = {x, y, u0, v0, r, y, u1, v0, x, b, u0, v1, r, b, u1, v1};
     if ((width > height) != landscape)
         for (int k = 0; k < 16; k += 4) {
             const float tmp = v[k];
@@ -344,13 +343,14 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
     }
     if (built != landscape) {
         pad::Build(landscape);
-        if (textures[2]) glDeleteTextures(1, &textures[2]);
-        textures[2] = 0;
+        if (textures[2]) glDeleteTextures(2, &textures[2]);
+        textures[2] = textures[3] = 0;
+        padChange = {};
         built = landscape;
     }
     const auto patch = pad::Update({input.buttons, settings.rate ? (fps + 5) / 10 : -1,
                                     mic::Status().live, volume::Shown()},
-                                   !textures[2]);
+                                   !textures[2], padChange);
     if (!composed[0] && !composed[1] && !upload[0] && !upload[1] && !patch.data && !stale)
         return true;
     if (guard::Lost())
@@ -368,9 +368,14 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
     }
     Screens(1);
     if (!textures[2])
-        textures[2] = texture(patch.w, patch.h, patch.data, GL_NEAREST);
+        for (int i = 2; i < 4; ++i)
+            textures[i] = texture(patch.w, patch.h, patch.data, GL_NEAREST);
     else {
-        glBindTexture(GL_TEXTURE_2D, textures[2]);
+        if (patch.data) {
+            shownPad ^= 1;
+            padChange = patch;
+        }
+        glBindTexture(GL_TEXTURE_2D, textures[shownPad]);
         if (patch.data)
             glTexSubImage2D(GL_TEXTURE_2D, 0, patch.x, patch.y, patch.w, patch.h, GL_RGBA,
                             GL_UNSIGNED_BYTE, patch.data);
@@ -386,8 +391,14 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
         Quad(0, 0, layout::Strip, size.y, 0, .5f);
         Quad(layout::Height - layout::Strip, 0, layout::Strip, size.y, .5f, 1);
         glDisable(GL_BLEND);
-    } else
-        Quad(0, layout::PadY, size.x, size.y);
+    } else {
+        constexpr float side = float(layout::Margin) / layout::Width;
+        constexpr int rows = layout::PadY - layout::PadTop;
+        const float split = float(rows) / size.y;
+        Quad(0, layout::PadY, size.x, size.y - rows, 0, 1, split, 1);
+        Quad(0, layout::PadTop, layout::Margin, rows, 0, side, 0, split);
+        Quad(layout::Width - layout::Margin, layout::PadTop, layout::Margin, rows, 1 - side, 1, 0, split);
+    }
     raster::EndTimer();
     profile::Timer swap(profile::sample.swap);
     return context->Swap().ok();
