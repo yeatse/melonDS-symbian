@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "audio.h"
 #include "stretch.h"
+#include "watch.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -354,6 +355,7 @@ Audio::Audio() {
     // It sleeps nearly always, but must not wait for the end of a frame.
     player->thread.SetPriority(EPriorityMuchMore);
     player->thread.Logon(player->done);
+    watch::Thread("audio", player->thread.Id(), false);
     player->thread.Resume();
 }
 Audio::~Audio() {

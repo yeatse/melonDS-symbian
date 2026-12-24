@@ -7,6 +7,8 @@
 #include "quiet.h"
 #include "recompiler.h"
 #include "window.h"
+#include "../app/watch.h"
+#include "../video/guard.h"
 #include <cstring>
 #include <e32debug.h>
 #include <e32std.h>
@@ -1674,7 +1676,8 @@ void Faulted(TExcType type) {
             ++jit::generation[0];
             return;
         }
-        RDebug::Printf("melonDS fault: address %08x pc %08x lr %08x, arena %08x", stack[i + 2], r[15], r[14], u32(arena));
+        guard::Log("arena %08x+%x", unsigned(u32(arena)), unsigned(cursor * 4));
+        watch::Fault(type, stack[i + 2], reinterpret_cast<const TUint32 *>(r));
         break;
     }
     User::Panic(_L("KERN-EXEC"), 3);

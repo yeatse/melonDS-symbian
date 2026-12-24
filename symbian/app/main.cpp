@@ -4,6 +4,7 @@
 #include "cartridge.h"
 #include "display.h"
 #include "audio.h"
+#include "watch.h"
 #include "../cpu/rec_runtime.h"
 #include "replay.h"
 #include "profile.h"
@@ -18,6 +19,7 @@
 #include "../video/guard.h"
 #include "bench.h"
 #include "files.h"
+#include <mimalloc.h>
 #include "report.h"
 #include <e32debug.h>
 #include <e32std.h>
@@ -372,6 +374,11 @@ int main() {
         return err;
     belle::paths::Open(fs);
     belle::guard::Open();
+    belle::watch::Thread("main", RThread().Id(), true);
+    belle::watch::Allocations();
+    // One large arena, see the address budget in CMakeLists.txt
+    if (mi_reserve_os_memory(64 << 20, false, false))
+        belle::guard::Log("no address space for the arena");
 #ifdef MELONDS_DIAGNOSTICS
     belle::guard::Describe();
 #endif
@@ -386,6 +393,7 @@ int main() {
         belle::compose::Prove();
     }
     belle::compose::CheckBytes();
+    belle::compose::MeasureObjects();
 #endif
     TEntry trace;
     const bool regression = fs.Entry(belle::paths::Private(belle::ReplayName), trace) == KErrNone;

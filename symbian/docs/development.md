@@ -146,8 +146,13 @@ be tested alone.
 `log.txt` has a line every two seconds with microseconds per frame, and up to
 six `slow` lines for single frames of 25 ms or more. `mix` is the time to submit
 the 2D passes, `area` how much of the screens they cover, and `texkb` and `up`
-what was uploaded. The `bytes` lines at the start tell which bytes the GPU
+what was uploaded. `memory` appears when the use changes by a megabyte. The `bytes` lines at the start tell which bytes the GPU
 stores wrongly when a shader writes them.
+
+After a crash, the last lines are `thread main ended` with the panic, and before
+it `fault` with the registers or `allocation failed`. `calls` lists words of the
+stack that may be return addresses. Add 0x8000 and look them up in the
+`melonds.elf` of the same build; some are left over from earlier calls.
 
 For more, create `melonds\profile.on`, play, return to the library, and copy `perf.csv`:
 

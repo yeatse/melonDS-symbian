@@ -42,6 +42,7 @@ struct Shader {
 } shaders[96];
 unsigned shaderCount;
 bool proving;
+const char *volatile place = "core";
 constexpr TInt JournalSize = 16 * 1024;
 
 void Append(RFile &file, const char *text) {
@@ -181,13 +182,16 @@ void Close() {
     Log("exit");
 }
 
+const char *Place() { return place; }
 void Begin(Stage stage) {
+    place = names[stage];
     if (uses[stage] >= Trial || state[stage] == Good || state[stage] == Started)
         return;
     state[stage] = Started;
     Record("begin", names[stage]);
 }
 void End(Stage stage) {
+    place = "core";
     if (lost || uses[stage] >= Trial)
         return;
     ++uses[stage];

@@ -28,14 +28,16 @@ else()
   set(core_target melonds)
   include(SymbianApp)
   include(SymbianGuestServices)
-  symbian_add_executable(melonds app/main.cpp app/platform.cpp video/guard.cpp app/paths.cpp app/ui.cpp app/menu.cpp)
+  symbian_add_executable(melonds app/main.cpp app/platform.cpp video/guard.cpp app/paths.cpp app/ui.cpp app/menu.cpp app/watch.cpp)
   # The SDK adds every source file below this directory, but these are programs of their own.
   get_target_property(sources melonds SOURCES)
   list(FILTER sources EXCLUDE REGEX "/symbian/(probes|tests)/")
   set_property(TARGET melonds PROPERTY SOURCES ${sources})
-  # Virtual arena reservation, distinct from both the actual committed
-  # pages and E32's native heap. Leave room for the largest boot prefix.
-  symbian_set_mimalloc_address_budget(melonds 128)
+  # Addresses for the C++ allocator, not memory. An arena needs 32 MiB more than
+  # its size for the alignment: the first one takes 48 MiB, the one that main()
+  # reserves 96, and one more fits. Without space for an arena, new ends the
+  # program although most of the budget is unused.
+  symbian_set_mimalloc_address_budget(melonds 192)
   symbian_enable_pcm16(melonds)
   symbian_enable_volume_keys(melonds)
   symbian_enable_native_leaves(melonds SOURCES app/audio.cpp)

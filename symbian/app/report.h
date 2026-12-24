@@ -4,6 +4,7 @@
 #include "paths.h"
 #include "profile.h"
 #include "../video/guard.h"
+#include "watch.h"
 #include <e32debug.h>
 #include <algorithm>
 #include <cstdio>
@@ -146,12 +147,13 @@ public:
         for (u32 i = 0; i < std::min<u32>(slowCount, std::size(slow)); ++i) {
             const auto &s = slow[i].sample;
             guard::Log("slow f=%u of %u total=%u core=%u raster=%u geo=%u vbo=%u mix=%u present=%u swap=%u draws=%u "
-                       "batches=%u tex=%u texkb=%u up=%u aux=%u pad=%u reads=%u area=%u",
+                       "batches=%u sprites=%u tex=%u texkb=%u up=%u aux=%u pad=%u reads=%u area=%u",
                        slow[i].frame, slowCount, slow[i].total, s.core, s.raster, s.geometry, s.vertexUpload, s.mix,
-                       s.present, s.swap, s.draws, s.batches, s.uploads, s.texBytes >> 10,
+                       s.present, s.swap, s.draws, s.batches, s.sprites, s.uploads, s.texBytes >> 10,
                        u32(s.bgBytes + s.objBytes) >> 10, s.auxBytes >> 10, s.padBytes >> 10, s.reads,
                        s.area / (256 * 192 / 100));
         }
+        watch::Memory();
         slowCount = 0;
         profile::sample = {};
         return true;

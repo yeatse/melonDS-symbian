@@ -8,6 +8,7 @@ class GPU;
 namespace belle::compose {
 bool Start(melonDS::GPU &gpu);
 void Stop();
+void MeasureObjects(); // logs what they cost the GPU
 void CheckBytes(); // logs which bytes the GPU gets wrong
 void Prove(); // tries the shaders on a new phone, see guard.h
 void Begin();

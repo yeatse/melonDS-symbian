@@ -46,6 +46,8 @@ bool Fresh();
 // except count the use.
 void Begin(Stage stage);
 void End(Stage stage);
+// The stage at work, for reports of a crash
+const char *Place();
 void Log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // Identify the driver and measure the basic costs which an emulator hides.
 void Describe();

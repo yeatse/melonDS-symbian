@@ -126,6 +126,11 @@ one are left out, and an unchanged screen is reused. An `Area`
 (one bit per tile) limits object passes to what the objects cover. If only
 objects changed, only the tiles where they were and are now are composed again.
 
+Objects are decoded once into pictures of palette indices (`objects.h`), which
+stay until their tiles change. The CPU cuts rotated objects to their outline, so
+the shader of a pixel is a single fetch. Window masks have two sets, because
+games with 3D on both screens change the windows in every other frame.
+
 Memory of layers and objects that are off is not looked at. A game with 3D on
 both screens moves the same banks in turn, and would upload everything again in
 each frame. `VRAMTaken` tells a set of changes that another one has taken over
@@ -148,6 +153,14 @@ If a texture or buffer changes while the GPU still reads it, the driver waits or
 copies all of it. Pages of the atlas, the buffer of meshes and the picture of
 the keys therefore have two or three copies. A change goes to one that the GPU
 is done with, and the others catch up when it is their turn.
+
+### Memory
+
+C++ allocations come from mimalloc, whose arenas must be aligned to 32 MiB.
+Symbian does not let a program choose the address of a chunk, so an arena of
+16 MiB takes 48 MiB of the address budget. `main` therefore reserves one large
+arena at the start. If an allocation fails, `new` ends the program without a
+message; `watch.cpp` writes the size and the calls to `log.txt`.
 
 ## Sound
 
