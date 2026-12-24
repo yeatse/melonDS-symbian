@@ -37,9 +37,13 @@ jobs:
 
       - name: Build the package
         env:
+          MELONDS_DIAGNOSTICS: 'OFF'
           SYMBIAN_SDK: ${{ runner.temp }}/sdk
           SYMBIAN_CLI: ${{ runner.temp }}/venv/bin/symbian
         run: |
+          # The number of the run is the last part of the version.
+          sed -i -E 's/^(version = \[[0-9]+, [0-9]+, )0\]$/\1${{ github.run_number }}]/' symbian/symbian.toml
+          grep -F ', ${{ github.run_number }}]' symbian/symbian.toml
           symbian/build.sh
           echo "NAME=melonds-$(git rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
 

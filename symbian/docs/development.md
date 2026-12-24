@@ -24,14 +24,16 @@ The SDK compiles every source file below `symbian/`. `CMakeLists.txt` takes
 | CMake option | Purpose |
 | --- | --- |
 | `MELONDS_HOST` | Builds the core and its tests for the computer |
+| `MELONDS_DIAGNOSTICS` | Writes logs and tries the shaders at the first start. On by default, off on GitHub; the environment variable of the same name sets the default |
 | `MELONDS_BENCH_CHECKPOINT` | Development build with snapshots, frame dumps and frame marks. Off in releases |
 | `MELONDS_COARSE_DIVISION` | Makes shader divisions wrong by this many units of 2^-23, as on the phone |
 
 Every push builds the package on GitHub (`.github/workflows/symbian.yml`). The
 artifact `melonds-<commit>` holds the unsigned package; `melonds-<commit>-elf`
-holds the symbols to resolve a crash address. The first line of a session in
-`log.txt` names the same commit. A local build names the commit it started from
-and does not show uncommitted changes.
+holds the symbols to resolve a crash address. That package has the number
+of the run as the last part of its version, writes no logs and does not test the GPU. Use a local build to look for a problem: the first line
+of a session in its `log.txt` names the commit it started from, but does not
+show uncommitted changes.
 
 ## Tests without a game
 
@@ -141,8 +143,13 @@ be tested alone.
 
 ### On the phone
 
-`log.txt` has a line every two seconds with microseconds per frame. For more,
-create `melonds\profile.on`, play, return to the library, and copy `perf.csv`:
+`log.txt` has a line every two seconds with microseconds per frame, and up to
+six `slow` lines for single frames of 25 ms or more. `mix` is the time to submit
+the 2D passes, `area` how much of the screens they cover, and `texkb` and `up`
+what was uploaded. The `bytes` lines at the start tell which bytes the GPU
+stores wrongly when a shader writes them.
+
+For more, create `melonds\profile.on`, play, return to the library, and copy `perf.csv`:
 
 ```sh
 python3 symbian/tests/phone.py perf.csv

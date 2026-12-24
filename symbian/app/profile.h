@@ -18,9 +18,13 @@ struct Sample {
     Counter readback = 0, uploads = 0, reused = 0, fallback = 0, captured = 0;
 };
 extern Sample sample;
+#ifdef MELONDS_DIAGNOSTICS
 extern bool enabled;
 // Frame phase timings for the device log. Cheap enough for normal play.
 extern bool timing;
+#else
+constexpr bool enabled = false, timing = false;
+#endif
 extern Counter linePhase;
 inline Counter frame = 0;
 Counter Clock();

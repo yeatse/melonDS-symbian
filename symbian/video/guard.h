@@ -30,6 +30,7 @@ enum Blending : unsigned { Opaque, Associated, Layers, Weighted };
 // it now or did so in an earlier run.
 unsigned Link(const char *title, const char *vertex, const char *fragment,
               std::initializer_list<const char *> attributes, Blending blending = Opaque);
+#ifdef MELONDS_DIAGNOSTICS
 // Opens the journal and the log in the melonds folder. Call once per process.
 void Open();
 void Close();
@@ -48,6 +49,13 @@ void End(Stage stage);
 void Log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // Identify the driver and measure the basic costs which an emulator hides.
 void Describe();
+#else
+inline void Open() {}
+inline void Close() {}
+inline void Begin(Stage) {}
+inline void End(Stage) {}
+template <class... T> void Log(const char *, const T &...) {}
+#endif
 // Any GL error since startup. Nothing may be submitted once this is set.
 bool Lost();
 // Cheap periodic check, called once per presented frame.

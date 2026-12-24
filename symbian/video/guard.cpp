@@ -20,6 +20,7 @@ namespace {
 constexpr unsigned Interval = 64;
 bool lost;
 unsigned frames;
+#ifdef MELONDS_DIAGNOSTICS
 // Bump when a stage changes enough to deserve another trial on the phone.
 constexpr char Header[] = "melonds-gpu 2\n";
 constexpr const char *names[Count] = {"present",  "mixer",     "sprites", "readback",
@@ -108,8 +109,10 @@ void Error(Stage stage, unsigned error) {
     Record("failed", names[stage]);
     Log("GL error %x in %s, f=%u", error, names[stage], unsigned(profile::frame));
 }
+#endif
 } // namespace
 
+#ifdef MELONDS_DIAGNOSTICS
 void Log(const char *format, ...) {
     char line[400];
     va_list args;
@@ -206,6 +209,7 @@ void End(Stage stage) {
         Log("GPU stage %s good, f=%u", names[stage], unsigned(profile::frame));
     }
 }
+#endif
 
 bool Lost() { return lost; }
 void Frame() {
@@ -327,6 +331,7 @@ GLuint Build(const char *title, const char *vertex, const char *fragment,
     glDeleteShader(f);
     return program;
 }
+#ifdef MELONDS_DIAGNOSTICS
 // Draws with every blend state the program meets. Returns the GL error, and
 // which draw it was.
 GLenum Try(GLuint program, Blending blending, unsigned &count) {
@@ -413,6 +418,7 @@ GLenum Try(GLuint program, Blending blending, unsigned &count) {
     gpu_stats::Bind(0);
     return glGetError();
 }
+#endif
 // Nothing may touch the context any more, not even to delete it. The kernel
 // releases it along with the process.
 [[noreturn]] void Stop() {
@@ -420,6 +426,7 @@ GLenum Try(GLuint program, Blending blending, unsigned &count) {
     for (;;)
         User::After(1000000);
 }
+#ifdef MELONDS_DIAGNOSTICS
 void Save(const char *name, const char *reason, const char *vertex, const char *fragment) {
     RFile file;
     if (file.Replace(fs, paths::Data(_L("badshader.txt")), EFileWrite) != KErrNone)
@@ -431,8 +438,20 @@ void Save(const char *name, const char *reason, const char *vertex, const char *
         Append(file, text);
     file.Close();
 }
+#endif
 } // namespace
 
+#ifndef MELONDS_DIAGNOSTICS
+unsigned Link(const char *title, const char *vertex, const char *fragment,
+              std::initializer_list<const char *> attributes, Blending) {
+    if (lost)
+        return 0;
+    const GLuint program = Build(title, vertex, fragment, attributes);
+    if (!program)
+        Stop();
+    return program;
+}
+#else
 Proving::Proving() { proving = true; }
 Proving::~Proving() { proving = false; }
 bool Fresh() {
@@ -566,4 +585,5 @@ void Describe() {
     glDeleteTextures(1, &texture);
     Log("GL us: 8 screen uploads %u, 64 glGetError %u", upload, query);
 }
+#endif
 } // namespace belle::guard

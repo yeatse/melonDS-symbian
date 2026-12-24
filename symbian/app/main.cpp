@@ -32,7 +32,9 @@ extern bool stopped, saveDirty;
 
 namespace belle::profile {
 Sample sample{};
+#ifdef MELONDS_DIAGNOSTICS
 bool enabled, timing;
+#endif
 Counter linePhase;
 Counter Clock() {
     TTime t;
@@ -370,9 +372,12 @@ int main() {
         return err;
     belle::paths::Open(fs);
     belle::guard::Open();
+#ifdef MELONDS_DIAGNOSTICS
     belle::guard::Describe();
+#endif
     if (!belle::ui::Open(fs))
         RDebug::Printf("melonDS has no font");
+#ifdef MELONDS_DIAGNOSTICS
     {
         belle::guard::Proving proving;
         if (belle::guard::Fresh())
@@ -381,6 +386,7 @@ int main() {
         belle::compose::Prove();
     }
     belle::compose::CheckBytes();
+#endif
     TEntry trace;
     const bool regression = fs.Entry(belle::paths::Private(belle::ReplayName), trace) == KErrNone;
     if (!regression)

@@ -10,6 +10,16 @@
 #include <iterator>
 
 namespace belle {
+#ifndef MELONDS_DIAGNOSTICS
+struct Report {
+    bool Open(RFs &, bool) { return true; }
+    void Restart() {}
+    void Frame(u32, bool) {}
+    void Begin() {}
+    void End(u32) {}
+    bool Brief(u32, int, u32) { return false; }
+};
+#else
 // Turns the counters of profile::sample into log lines and perf.csv.
 class Report {
     using u32 = melonDS::u32;
@@ -147,4 +157,5 @@ public:
         return true;
     }
 };
+#endif
 } // namespace belle
