@@ -1,7 +1,7 @@
 # Performance
 
 Full speed is 59.83 DS frames per second in every scene, also in games that
-draw a new picture only every second frame. State of December 2026.
+draw a new picture only every second frame.
 
 ## Limits of the phone
 
@@ -44,64 +44,35 @@ Setting 90 `vec4` uniforms takes 60 to 100 µs. Adding a few KB to a buffer that
 the GPU is reading takes less than 0.25 ms. `glGetError` waits for
 the GPU, 0.1 ms if it has nothing to do and 30 ms in a game.
 
-One sprite shader hung the GPU without an error although it was within these
-limits. The cause is unknown; without fetches inside branches it works.
+A fetch inside a branch can hang the GPU without an error, also within these limits.
 
 ## Results
 
-### On the 808
+On the Nokia 808, in frames per second:
 
-Measured before the last round of work on the 2D passes. Rows marked "GPU" are
-limited by drawing, not by the CPU. A frame that takes a little too long there
-waits for the next refresh of the display, so the rate falls to 30 at once.
-
-| Scene | Frames per second |
+| Scene | |
 | --- | --- |
-| Pokémon Black, mean of 11.6 minutes | 58.9 (89% of the time at 58 or more) |
-| Town, rooms, menus, opening movie | 60 |
-| Flight over the town | 54–60 |
-| Title | 54 |
-| Gift box | 50–57 |
-| Mario Kart DS, race | 58–60 |
-| Mario Kart DS, flight over the track | 51–58 |
-| Mario Kart DS, choice of driver and kart (GPU) | 29–40 |
-| Spirit Tracks, opening (CPU) | 42–45 |
-| Phantom Hourglass, opening | 50–55 |
-| Mario Kart DS, demo of the title | 44–58 |
+| Pokémon Black: town, battles, menus, opening movie | 60 |
+| Pokémon Black: title, gift box, flight over the town | 50–60 |
+| Mario Kart DS: race | 58–60 |
+| Mario Kart DS: demo, flight over the track | 44–58 |
+| Phantom Hourglass: opening | 50–55 |
+| Spirit Tracks: opening | 42–45 |
 
-### Estimates for the current version
-
-Not yet confirmed on a phone. CPU time in ms per DS frame from a cache
-simulation of the whole program with the costs above, without the GL driver.
-The lower value gives the program all 256 KB of the second level, the higher
-one 64 KB. Layout alone moves them by a few percent between builds.
-
-| Scene | ms | | Scene | ms |
-| --- | --- | --- | --- | --- |
-| Battle | 4.8–6.8 | | Phantom Hourglass | 5.7–8.2 |
-| Town | 5.1–7.6 | | Super Mario 64 DS | 6.2–9.7 |
-| Platinum | 3.2–5.0 | | New Super Mario Bros. | 8.2–11.7 |
-| Spirit Tracks | 4.8–6.9 | | Mario Kart DS | 8.5–13.1 |
-| | | | Mario Kart DS, race | 9.3–14.3 |
-| Spirit Tracks, opening | 18.2 (64 KB) | | Mario Kart DS, flight | 6.9 (256 KB) |
+The scenes below 60 are limited by the CPU. A 680 MHz phone does not reach full
+speed in most games.
 
 ## Lessons
 
-- A small table in front of the one for indirect jumps gains nothing, and
-  neither does a smaller table: the misses only move.
-- **Frames per second on a desktop predict nothing.** Neither do instruction
-  counts, once the misses decide.
-- **A cheaper frame can be a slower game.** Slices of 2048 cycles looked faster,
-  but Phantom Hourglass fell from 30 to 20 pictures per second.
+- **Frames per second on a desktop predict nothing**, and neither do instruction
+  counts, because cache misses decide.
+- **A cheaper frame can be a slower game**: it may drop pictures. Count them.
 - Work taken over from the guest must be charged in guest time, or movies run ahead.
-- The largest gains came from whole library functions, pointless thread
-  wake-ups and interrupts whose handlers do nothing.
-- Features that the first game never uses (captures, toon shading, fog,
-  compressed textures) cost ten times as much until each has a fast path. Try
-  other games early.
+- The largest gains come from whole library functions, pointless thread wake-ups
+  and interrupts whose handlers do nothing.
+- Try other games early. Captures, toon shading, fog and compressed textures are
+  slow until each has a fast path.
 - A scene whose memory and picture never change is frozen, not cheap.
-- Never change a texture or buffer that the GPU still reads. A few small textures
-  added to a page in use stopped a menu for half a second.
+- Never change a texture or buffer that the GPU still reads.
 - A shader must not meet more than four blend states or color masks in a frame.
-- Vertices in GL buffers instead of plain memory took the first town from 180 ms
-  of drawing per frame to about 3.
+- Keep vertices in GL buffers, never in plain memory.

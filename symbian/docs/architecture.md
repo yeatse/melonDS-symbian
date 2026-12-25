@@ -51,18 +51,15 @@ register numbers. The interpreter handles what is rare.
 - **Math unit.** Division and square root registers are laid out as in the
   device and served by stubs. Results come from a VFP estimate corrected with
   integers (`math_unit.h`), including division by zero, overflow and wide quotients.
-- **Geometry commands** wait in a buffer until the program touches a related
-  register, VBlank comes near or a DMA starts (`Queue`, `Drain`, `Ordered`).
-  This keeps core code and translated code from evicting each other. A write to
-  a port of the engine joins them as a packed command (`Stubs::command`).
-- **Interrupts** of the DS library change the mode and the saved status all the
-  time. Shared stubs exchange the banked registers; C++ only helps with user
-  mode, FIQ and a request that is taken at once.
-- **Library functions.** `Recognize` finds functions of the NitroSDK by their
-  code: waking a thread queue, copying and clearing memory or sprites, sending geometry.
-  `list_sender.h` takes over `MI_SendGXCommandAsync` and its `Fast` variant and passes a whole display
-  list to `GPU3D::FeedList`; `CardLoop` copies cartridge data. The guest time is
-  still charged. A function that does not match exactly is translated as usual.
+- **Geometry commands**, also those written to ports, wait in a buffer until the
+  program touches a related register, VBlank comes near or a DMA starts
+  (`Queue`, `Drain`, `Ordered`).
+- **Mode changes** and returns from interrupts are shared stubs. User mode, FIQ
+  and a pending interrupt go to C++.
+- **Library functions** of the NitroSDK are recognized by their code
+  (`Recognize`) and run natively: waking threads, copying and clearing memory,
+  sending display lists (`list_sender.h`), reading the cartridge. Their guest time
+  is still charged. A function that does not match exactly is translated as usual.
 
 Aligned block transfers use `LDM`/`STM` on host memory, and the ARM11 faults if
 an address is not a multiple of four. Arrays of guest memory therefore need an
@@ -102,7 +99,7 @@ plane. It takes whole ranges of commands (`GPU3D::Feed`) and transforms
 vertices with hand-written assembly. A change of the geometry engine usually
 has to be made in `meshVS` as well.
 
-`scene.h` draws both kinds. For the polygons of the geometry engine it draws the polygon list into a 256×192 texture:
+`scene.h` draws both kinds into a 256×192 texture:
 
 - Small textures share an atlas (`atlas.h`), and opaque polygons are sorted by
   state, which leaves 4 to 6 draws per frame. Translucent ones keep their order.
@@ -126,11 +123,10 @@ batch. `layers.h` has a small shader for each kind of layer, and one with
 windows, mosaic and extended palettes. `Mixer::Compose` draws from back to
 front. The alpha of the target tells whether a pixel is a second target for
 blending, so blending and brightness run in hardware. The driver compiles a
-program again for each blend state and seems to keep four results, so
-`layers::States` spreads the states over several programs. Layers under an opaque
-one are left out, and an unchanged screen is reused. An `Area`
-(one bit per tile) limits object passes to what the objects cover. A picture is
-always composed whole.
+program for each blend state and keeps only a few, so `layers::States` spreads
+them over several programs. Layers under an opaque one are left out, and an
+unchanged screen is reused. An `Area` (one bit per tile) limits object passes to
+what the objects cover. A picture is always composed whole.
 
 Objects are decoded once into pictures of palette indices (`objects.h`), which
 stay until their tiles change. The CPU cuts rotated objects to their outline, so
@@ -180,7 +176,6 @@ message; `watch.cpp` writes the size and the calls to `log.txt`.
   changing its pitch. **Never tie the pitch to the frame rate.** At full speed it
   only resamples by up to 0.4% against clock drift.
 - The driver gets about 20 ms at a time, more after a gap.
-
 - The phone plays nothing while it records, and some games sample the microphone
   all the time, so it opens only while the camera key is held. `Display::Capture`
   takes that key from the system (`SwEvent`) while the program is in front.
