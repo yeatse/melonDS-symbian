@@ -29,6 +29,7 @@ struct Env {
         return true;
     }
     Port Find(u32, u32, u32, bool) { return {}; }
+    BiosTable Service(u32) { return {}; }
     bool System(u32, u32 &) { return false; }
     bool Constant(u32 a, u32 &v) { return !(a & 3) && Fetch(a, false, v); }
     u32 CodeCost(u32, bool) { return 1; }

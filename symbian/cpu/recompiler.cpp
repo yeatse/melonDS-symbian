@@ -58,7 +58,6 @@ struct Core {
     u32 filled[4096]; // guest page of each entry
     u16 owner[4096];  // physical page behind it
     u32 count;
-    u32 *bank[16];    // by the low bits of the mode, null for user and system
     s64 goal;         // original end of a slice that was cut for an IRQ
     bool cut;
 };
@@ -263,6 +262,7 @@ Record *Find(u32 key, u32 cpu, bool dead) {
     return nullptr;
 }
 
+constexpr u32 ServiceCost = 60; // what the way through the BIOS takes
 template <class CPU> struct Env {
     CPU &cpu;
     u32 page = ~0u;
@@ -361,6 +361,34 @@ template <class CPU> struct Env {
                 return true;
             }
         return false;
+    }
+    BiosTable Service(u32 number) {
+        BiosTable t;
+        if constexpr (!std::is_same_v<CPU, ARMv5>) {
+            const u8 *bios = cpu.NDS.GetARM7BIOS().data();
+            const auto word = [&](u32 at) { return *reinterpret_cast<const u32 *>(bios + (at & 0x3ffc)); };
+            const u32 handler = 16 + (s32(word(8) << 8) >> 6);
+            if (cpu.ExceptionBase || word(handler) != 0xe92d5010 || word(handler + 0x28) != 0xe79ff10c)
+                return t;
+            const u32 entry = word(handler + 0x30 + 4 * number);
+            if (number == 0x1b) { // pitch: add r0,r0,r0; ldr r1,[pc,#-x]; ldrh r0,[r1,r0]
+                const u32 load = word(entry + 4);
+                if (word(entry) != 0xe0800000 || load >> 12 != 0xe51f1 || word(entry + 8) != 0xe19100b0)
+                    return t;
+                t.base = word(entry + 12 - (load & 0xfff));
+                t.size = 768;
+                t.half = true;
+            } else if (number == 0x1c) { // volume: sub r1,pc,#x; ldrb r0,[r1,r0]
+                const u32 base = word(entry), rot = base >> 7 & 30, imm = base & 255;
+                if (base >> 12 != 0xe24f1 || word(entry + 4) != 0xe7d10000)
+                    return t;
+                t.base = entry + 8 - (rot ? imm >> rot | imm << (32 - rot) : imm);
+                t.size = 724;
+            }
+            t.host = u32(bios) + t.base;
+            t.cost = ServiceCost;
+        }
+        return t;
     }
     u32 CodeCost(u32 pc, bool thumb) {
         if constexpr (std::is_same_v<CPU, ARMv5>) {
@@ -518,7 +546,7 @@ template <class CPU> const u32 *Lookup(CPU &cpu, u32 key) {
 
 // Saved r13, r14 and SPSR of a mode. While the mode is active its slots hold
 // the registers of the user bank instead.
-template <class CPU> inline u32 *Bank(CPU &, u32 mode) { return cores[Index<CPU>].bank[mode & 15]; }
+template <class CPU> inline u32 *Bank(CPU &, u32 mode) { return cores[Index<CPU>].context.bank[mode & 15]; }
 // Neither mode is FIQ.
 template <class CPU> inline void Switch(CPU &cpu, u32 *r, u32 from, u32 to) {
     if (from == to)
@@ -637,7 +665,7 @@ template <class CPU> struct Slow {
         }
         return false;
     }
-    // Calls of the BIOS that sound drivers and idle threads make all the time.
+    // Calls of the BIOS that idle threads make all the time, see also Env::Service.
     // The free BIOS changes the mode and the bank six times for each.
     static bool Service(CPU &cpu, Frame *f, const u32 *desc) requires(index == 1) {
         const u8 *bios = cpu.NDS.GetARM7BIOS().data();
@@ -661,27 +689,10 @@ template <class CPU> struct Slow {
             f->r[2] = 0x80;
             Leave(cpu, f, cost);
             return true;
-        case 0x1b: { // pitch: add r0,r0,r0; ldr r1,[pc,#-x]; ldrh r0,[r1,r0]
-            const u32 load = word(entry + 4);
-            if (word(entry) != 0xe0800000 || load >> 12 != 0xe51f1 || word(entry + 8) != 0xe19100b0 ||
-                f->r[0] > 767)
-                return false;
-            f->r[1] = word(entry + 12 - (load & 0xfff));
-            f->r[0] = *reinterpret_cast<const u16 *>(bios + f->r[1] + 2 * f->r[0]);
-            break;
-        }
-        case 0x1c: { // volume: sub r1,pc,#x; ldrb r0,[r1,r0]
-            const u32 base = word(entry), rot = base >> 7 & 30, imm = base & 255;
-            if (base >> 12 != 0xe24f1 || word(entry + 4) != 0xe7d10000 || f->r[0] > 723)
-                return false;
-            f->r[1] = entry + 8 - (rot ? imm >> rot | imm << (32 - rot) : imm);
-            f->r[0] = bios[f->r[1] + f->r[0]];
-            break;
-        }
         default:
             return false;
         }
-        f->cycles -= 60; // what the way through the BIOS takes
+        f->cycles -= ServiceCost;
         return true;
     }
     // Registers that do not depend on the time and change nothing when read.
@@ -956,12 +967,22 @@ template <class CPU> struct Slow {
         Leave(cpu, f, cost);
         return 0;
     }
+    // Calculate the result at an offset from the first register of the math unit.
+    static void Finish(u32 offset) {
+        cores[0].cpu->NDS.ReadMath(0x04000280 + offset);
+    }
     static u32 Multi(u32 addr, const u32 *desc, Frame *f) {
         CPU &cpu = Get(f);
         const u32 cost = desc[1] >> 17, regs = desc[1] & 0xffff;
         const bool load = desc[1] & 0x10000;
         ++stats[index].multiple;
         Count(2 - !!(desc[1] & 0x10000), desc[0] | index, addr);
+        if (addr == 0x04000210 && load && regs < 0x8000 && __builtin_popcount(regs) == 2) {
+            // Every interrupt handler begins with this: IE and IF
+            f->r[__builtin_ctz(regs)] = cpu.NDS.IE[index];
+            f->r[31 - __builtin_clz(regs)] = cpu.NDS.IF[index];
+            return 0;
+        }
         if constexpr (index == 0) {
             auto &nds = cpu.NDS;
             if (addr - 0x04000280 < 0x40) {
@@ -1159,7 +1180,7 @@ template <class CPU> struct Slow {
             f->r[2] -= done * 4;
             // What the transfers and their interrupts take
             const u32 unit = cpu.NDS.ARM9MemTimings[0x04000400 >> 14][7] + 1;
-            f->cycles -= (done * unit << 1) + ListCost + (bytes - 1) / 0x1d8 * ChunkCost;
+            f->cycles -= (done * unit << 1) + ListCost + (sender.fast ? 0 : (bytes - 1) / 0x1d8 * ChunkCost);
             if (__builtin_expect(cpu.NDS.CPUStop & CPUStop_GXStall, 0)) {
                 Enter(cpu, desc, f, 0);
                 Leave(cpu, f, 0);
@@ -1248,6 +1269,60 @@ template <class CPU> struct Slow {
             nds.MuteTimer(n);
         }
     }
+    // Games send sprites this way, all at once or one at a time.
+    static u32 Halves(CPU &cpu, Frame *f, const u32 *desc) {
+        const u32 pc = desc[0], cost = desc[1] >> 8;
+        const bool copy = Routine(desc[1] & 255) == Routine::Copy16;
+        u32 &at = f->r[copy ? 12 : 3];
+        const u32 from = f->r[0] + at, to = f->r[1] + at;
+        const s32 left = s32(f->r[2]) - s32(at);
+        if (f->cycles <= 0 || left <= 0 || ((left | to | (copy ? from : 0)) & 1))
+            return Continue;
+        u32 bytes = std::min<u32>(u32(left), 2 * (u32(f->cycles) / cost + 1));
+        // Host address and the bytes up to the end of the page
+        const auto plain = [&](u32 addr, bool write) {
+            const u32 page = addr >> 12;
+            const u32 &bias = write ? cores[index].Write(page) : cores[index].Read(page);
+            if (!bias)
+                Fill(cpu, addr);
+            bytes = std::min(bytes, 4096 - (addr & 4095));
+            return bias ? reinterpret_cast<u8 *>(bias + addr) : nullptr;
+        };
+        const u8 *in = nullptr;
+        if (copy && !(in = plain(from, false)))
+            return Continue;
+        const auto value = [&](u32 i) { return copy ? *reinterpret_cast<const u16 *>(in + i) : u16(f->r[0]); };
+        u8 *out = nullptr;
+        if (index == 0 && (to >> 24 == 5 || to >> 24 == 6)) {
+            Enter(cpu, desc, f, 0);
+            for (u32 i = 0; i < bytes; i += 2)
+                cpu.NDS.ARM9Write16(to + i, value(i));
+        } else if (index == 0 && to >> 24 == 7) {
+            auto &nds = cpu.NDS;
+            const u32 place = to & 0x7ff;
+            if (!(nds.PowerControl9 & (place & 0x400 ? 1 << 9 : 1 << 1)))
+                return Continue;
+            bytes = std::min(bytes, 1024 - (place & 1023));
+            Enter(cpu, desc, f, 0);
+            nds.GPU.Sync();
+            nds.GPU.OAMDirty |= 1 << (place >> 10);
+            out = nds.GPU.OAM + place;
+        } else if (!(out = plain(to, true))) {
+            return Continue;
+        }
+        if (out && copy && bytes >= 32 && u32(out - in) >= bytes) {
+            memmove(out, in, bytes);
+        } else if (out) {
+            for (u32 i = 0; i < bytes; i += 2)
+                *reinterpret_cast<u16 *>(out + i) = value(i);
+        }
+        if (copy)
+            f->r[3] = value(bytes - 2);
+        at += bytes;
+        f->cycles -= bytes / 2 * cost;
+        // The original finds the end, or this comes again for the next page.
+        return bytes == u32(left) && f->cycles > 0 ? u32(Continue) : LeaveBlock(f, desc, pc, Dispatch);
+    }
     static u32 Hooked(CPU &cpu, Frame *f, const u32 *desc) {
         const u32 pc = desc[0], cost = desc[1] >> 8;
         const Routine kind = Routine(desc[1] & 255);
@@ -1261,6 +1336,8 @@ template <class CPU> struct Slow {
             Listen(cpu, pc);
             return Continue;
         }
+        if (kind == Routine::Copy16 || kind == Routine::Clear16)
+            return Halves(cpu, f, desc);
         u32 &from = f->r[0], &to = f->r[1];
         const u32 end = f->r[12];
         const s32 bytes = end - (kind == Routine::Send ? from : to);
@@ -1591,6 +1668,7 @@ template <class CPU> void Bind(Context &c) {
     c.multi = reinterpret_cast<u32>(&Slow<CPU>::Multi);
     c.special = reinterpret_cast<u32>(&Slow<CPU>::Special);
     c.miss = reinterpret_cast<u32>(&Slow<CPU>::Miss);
+    c.finish = reinterpret_cast<u32>(&Slow<CPU>::Finish);
 }
 
 struct HandlerMemory {
@@ -1768,10 +1846,10 @@ void Stop() {
 }
 void Run(ARMv5 &cpu) {
     cores[0].cpu = &cpu;
-    cores[0].bank[2] = cpu.R_IRQ;
-    cores[0].bank[3] = cpu.R_SVC;
-    cores[0].bank[7] = cpu.R_ABT;
-    cores[0].bank[11] = cpu.R_UND;
+    cores[0].context.bank[2] = cpu.R_IRQ;
+    cores[0].context.bank[3] = cpu.R_SVC;
+    cores[0].context.bank[7] = cpu.R_ABT;
+    cores[0].context.bank[11] = cpu.R_UND;
     cores[0].context.regs = cpu.R;
     cores[0].context.cpsr = &cpu.CPSR;
     cores[0].context.irq = &cpu.IRQ;
@@ -1793,10 +1871,10 @@ void Run(ARMv5 &cpu) {
 }
 void Run(ARMv4 &cpu) {
     cores[1].cpu = &cpu;
-    cores[1].bank[2] = cpu.R_IRQ;
-    cores[1].bank[3] = cpu.R_SVC;
-    cores[1].bank[7] = cpu.R_ABT;
-    cores[1].bank[11] = cpu.R_UND;
+    cores[1].context.bank[2] = cpu.R_IRQ;
+    cores[1].context.bank[3] = cpu.R_SVC;
+    cores[1].context.bank[7] = cpu.R_ABT;
+    cores[1].context.bank[11] = cpu.R_UND;
     cores[1].context.regs = cpu.R;
     cores[1].context.cpsr = &cpu.CPSR;
     cores[1].context.irq = &cpu.IRQ;

@@ -52,11 +52,13 @@ struct Context {
     u32 *gx;        // end of the words waiting for the geometry engine
     u32 miss;       // helper for an access whose page is not in the tables
     u8 *math;       // registers of the math unit, then "pending" of both parts
+    u32 finish;     // helper that calculates what is pending
+    u32 *bank[16];  // r13, r14 and SPSR by the low bits of the mode, null for user, system and FIQ
 };
 enum : u32 {
     CRegs = 0, CCpsr = 4, CTable = 8, CHash = 12, CLoad = 16, CStore = 20, CMulti = 24,
     CAbort = 28, CCycles = 32, CPC = 36, CAux = 40, CSpecial = 44, CIrq = 48,
-    CIme = 52, CIe = 56, CIf = 60, CGx = 64, CMiss = 68, CMath = 72,
+    CIme = 52, CIe = 56, CIf = 60, CGx = 64, CMiss = 68, CMath = 72, CFinish = 76, CBank = 80,
 };
 
 // Exit reasons in Context::aux. Anything else is the address of a branch
@@ -94,6 +96,12 @@ struct Port {
 };
 constexpr u32 PushBytes = 1024; // size and alignment of the buffer
 
+// A call of the BIOS that reads a table: r0 = table[r0] and r1 = its address.
+struct BiosTable {
+    u32 size = 0, host = 0, base = 0, cost = 0; // number of entries, 0 if it is something else
+    bool half = false;
+};
+
 // A system instruction is handled by C++ without leaving the block. The call
 // is followed by the guest pc with the Thumb bit, the ARM encoding and the
 // cycles up to and including the instruction. The helper returns one of
@@ -120,6 +128,8 @@ enum class Routine : u32 {
     Send,  // words from r0 to the fixed address r1 until r0 reaches r12
     Copy,  // words from r0 to r1 until r1 reaches r12
     Clear, // r0 to the words from r1 to r12
+    Copy16,  // half-words from r0 to r1, r12 is the offset and r2 its end
+    Clear16, // r0 to the half-words from r1, r3 is the offset and r2 its end
     Card,  // words of the game card to memory, see CardLoop
     List,  // display list for the geometry engine, see ListSender
     Mic,   // interrupt of the timer that samples the microphone, see MicSampler
@@ -224,6 +234,8 @@ template <class Fetch> Routine Recognize(u32 pc, Fetch &&fetch) {
         {Routine::Send, 5, {0xe150000c, 0xb8b00004, 0xb5812000, 0xbafffffb, 0xe12fff1e}},
         {Routine::Copy, 5, {0xe151000c, 0xb8b00004, 0xb8a10004, 0xbafffffb, 0xe12fff1e}},
         {Routine::Clear, 4, {0xe151000c, 0xb8a10001, 0xbafffffc, 0xe12fff1e}},
+        {Routine::Copy16, 5, {0xe15c0002, 0xb19030bc, 0xb18130bc, 0xb28cc002, 0xbafffffa}},
+        {Routine::Clear16, 4, {0xe1530002, 0xb18100b3, 0xb2833002, 0xbafffffb}},
     };
     u32 op;
     if (!fetch(pc, op))
@@ -281,6 +293,11 @@ struct Stubs {
     // of a store is in r1.
     u32 math[2], mathStore[2]; // [half-word]
     u32 send;                  // like special for Routine::Send
+    // Like special with an operand in r0: MSR CPSR_c or CPSR_fc with a new mode
+    // and its value, a return from an exception and its target.
+    u32 mode, back;
+    // Like mathStore for the ports of the geometry engine
+    u32 command;
     static constexpr u32 Slot(unsigned reg) { return reg ? reg - 2 : 0; } // r0, r3-r11
 };
 
@@ -661,9 +678,7 @@ inline Stubs EmitStubs(Assembler &a) {
         a.Put(0x35d20000 | Div);    // ldrblo r0,[r2,#..]
         a.Put(0x25d20000 | Sqrt);   // ldrbhs
         a.Put(0xe3500000);          // cmp r0,#0
-        a.Put(0x12810301);          // addne r0,r1,#0x04000000
-        a.Put(0x12800d0a);          // addne r0,r0,#0x280
-        a.B(s.load, 1);
+        const u32 pending = a.B(0, 1);
         const u32 plain = a.used;
         a.Put(0xe7920001);          // ldr r0,[r2,r1]
         const u32 done = a.used;
@@ -684,6 +699,21 @@ inline Stubs EmitStubs(Assembler &a) {
         a.Put(0xe1a00001);          // mov r0,r1
         a.Put(0x03800901);          // orreq r0,r0,#0x4000: division by zero
         a.B(done);
+        a.Fix(pending);
+        a.Store(3, 52);
+        a.Store(12, Cycles);
+        a.Store(14, Link);
+        a.Store(1, Aux);
+        a.Put(0xe1a00001);          // mov r0,r1
+        a.Load(3, Ctx);
+        a.Put(0xe5933000 | CFinish);
+        a.Put(0xe12fff33);          // blx r3
+        a.Load(1, Aux);
+        base(2);
+        a.Load(3, 52);
+        a.Load(12, Cycles);
+        a.Load(14, Link);
+        a.B(plain);
 
         s.mathStore[1] = a.used;
         offset(2);
@@ -772,6 +802,163 @@ inline Stubs EmitStubs(Assembler &a) {
         a.Load(2, Table);
         a.RestoreFlags(1);
         a.Put(0xe28ef00c);          // add pc,lr,#12
+    }
+    // Ports of the geometry engine become packed commands in the same buffer,
+    // so that the order is kept.
+    {
+        s.command = a.used;
+        a.Put(0xe2402301);          // sub r2,r0,#0x04000000
+        a.Put(0xe2422b01);          // sub r2,r2,#0x400
+        a.Put(0xe3520f73);          // cmp r2,#0x1cc
+        a.B(s.store, 2);
+        a.Put(0xe3100003);          // tst r0,#3
+        a.B(s.store, 1);
+        a.Store(14, Link);
+        a.Store(12, Cycles);
+        const u32 table = a.Put(0xe28fe000);  // add lr,pc,#..
+        a.Put(0xe7dee122);          // ldrb lr,[lr,r2,lsr #2]
+        a.Load(12, Ctx);
+        a.Put(0xe59c0000 | CGx);
+        a.Put(0xe35e0000);          // cmp lr,#0
+        a.Put(0xe2800008);          // add r0,r0,#8
+        a.Put(0x13100000 | (PushBytes - 8) >> 2 | 15 << 8); // tstne r0,#PushBytes-8
+        const u32 full = a.B(0, 0);
+        a.Put(0xe2400008);          // sub r0,r0,#8
+        a.Put(0xe1b0ef8e);          // movs lr,lr,lsl #31
+        a.Put(0xe1a02122);          // mov r2,r2,lsr #2
+        a.Put(0x44802004);          // strmi r2,[r0],#4
+        a.Put(0x24801004);          // strcs r1,[r0],#4
+        a.Put(0xe58c0000 | CGx);
+        a.Load(12, Cycles);
+        a.Load(14, Link);
+        a.Load(2, Table);
+        a.Put(0xe28ef008);          // add pc,lr,#8
+        a.Fix(full);
+        a.Put(0xe2820301);          // add r0,r2,#0x04000000
+        a.Put(0xe2800b01);          // add r0,r0,#0x400
+        a.Load(12, Cycles);
+        a.Load(14, Link);
+        a.B(s.store);
+        // By command: 1 sends its number, 2 the value. The others have more
+        // than one parameter or do more than draw.
+        if (!a.failed)
+            a.out[table] |= (a.used - table - 2) * 4;
+        constexpr auto kind = [](u32 c) -> u32 {
+            if (c < 0x10)
+                return 2;
+            if (c == 0x11 || c == 0x15 || c == 0x41)
+                return 1;
+            return c == 0x10 || (c >= 0x12 && c <= 0x14) || (c >= 0x20 && c <= 0x2b && c != 0x23) ||
+                   (c >= 0x30 && c <= 0x33) || c == 0x40 ? 3 : 0;
+        };
+        for (u32 c = 0; c < 0x74; c += 4)
+            a.Put(kind(c) | kind(c + 1) << 8 | kind(c + 2) << 16 | kind(c + 3) << 24);
+    }
+    // Interrupt handlers and the scheduler of the DS library change the mode
+    // all the time. User mode, FIQ and a request that is about to be taken are
+    // left to C++, which starts from the beginning.
+    {
+        // Sets rd to the bank of the mode in "status", with the context in r2. Changes lr.
+        const auto bank = [&](unsigned rd, unsigned status) {
+            a.Put(0xe200e00f | status << 16);                      // and lr,status,#15
+            a.Put(0xe082e10e);                                     // add lr,r2,lr,lsl #2
+            a.Put(0xe59e0000 | rd << 12 | CBank);                  // ldr rd,[lr,#..]
+        };
+        // Set the flags to "ne" if an interrupt is requested and "status" allows it. Changes lr.
+        const auto request = [&](unsigned status) {
+            a.Put(0xe592e000 | CIrq);
+            a.Put(0xe5dee000);                                     // ldrb lr,[lr]
+            a.Put(0xe3100080 | status << 16);                      // tst status,#0x80
+            a.Put(0x13a0e000);                                     // movne lr,#0
+            a.Put(0xe35e0000);                                     // cmp lr,#0
+        };
+        // Exchange r13 and r14 with those of a bank. Changes r0, r1 and lr.
+        const auto swap = [&](unsigned rb) {
+            a.Put(0xe3500000 | rb << 16);                          // cmp rb,#0
+            const u32 none = a.B(0, 0);
+            a.Load(0, 56);
+            a.Put(0xe8904002 | rb << 16);                          // ldm rb,{r1,lr}
+            a.Put(0xe5803000 | rb << 16);                          // str r3,[rb]
+            a.Put(0xe5800004 | rb << 16);                          // str r0,[rb,#4]
+            a.Move(3, 1);
+            a.Store(14, 56);
+            a.Fix(none);
+        };
+        const u32 slow = a.used;
+        a.Load(12, Cycles);
+        a.Load(14, Link);
+        a.B(s.special);
+
+        s.mode = a.used;
+        a.Store(14, Link);
+        a.Store(12, Cycles);
+        a.Load(1, Cpsr);
+        a.Load(2, Ctx);
+        a.Put(0xe310000e);          // tst r0,#14
+        a.Put(0x1311000e);          // tstne r1,#14
+        a.B(slow, 0);
+        request(0);
+        a.B(slow, 1);
+        bank(12, 1);
+        bank(2, 0);
+        a.Load(14, Link);
+        a.Put(0xe3c114f8);          // bic r1,r1,#0xf8000000
+        a.Put(0xe3c110ff);          // bic r1,r1,#0xff
+        a.Put(0xe59ee004);          // ldr lr,[lr,#4]
+        a.Put(0xe31e0702);          // tst lr,#1<<19: with the flags?
+        a.Load(14, Flags, 0);
+        a.Put(0x11a0e000);          // movne lr,r0
+        a.Put(0xe20ee4f8);          // and lr,lr,#0xf8000000
+        a.Put(0xe181100e);          // orr r1,r1,lr
+        a.Load(14, Link);
+        a.Put(0xe20000df);          // and r0,r0,#0xdf
+        a.Put(0xe3800010);          // orr r0,r0,#16
+        a.Put(0xe59ee000);          // ldr lr,[lr]
+        a.Put(0xe1811000);          // orr r1,r1,r0
+        a.Put(0xe20ee001);          // and lr,lr,#1
+        a.Put(0xe181128e);          // orr r1,r1,lr,lsl #5
+        a.Store(1, Cpsr);
+        a.Store(1, Flags);
+        swap(12);
+        swap(2);
+        a.Load(1, Flags);
+        a.Load(12, Cycles);
+        a.Load(14, Link);
+        a.Load(2, Table);
+        a.RestoreFlags(1);
+        a.Put(0xe28ef00c);          // add pc,lr,#12
+
+        s.back = a.used;
+        a.Store(14, Link);
+        a.Store(12, Cycles);
+        a.Load(1, Cpsr);
+        a.Load(2, Ctx);
+        bank(12, 1);
+        a.Put(0xe35c0000);          // cmp r12,#0
+        a.B(slow, 0);
+        a.Put(0xe59c1008);          // ldr r1,[r12,#8]
+        a.Put(0xe311000e);          // tst r1,#14
+        a.B(slow, 0);
+        request(1);
+        a.B(slow, 1);
+        a.Put(0xe3811010);          // orr r1,r1,#16
+        a.Put(0xe3110020);          // tst r1,#32
+        a.Put(0x13800001);          // orrne r0,r0,#1
+        a.Put(0x03c00003);          // biceq r0,r0,#3
+        a.Store(0, 60);
+        a.Store(1, Cpsr);
+        a.Store(1, Flags);
+        bank(2, 1);
+        swap(12);
+        swap(2);
+        a.Load(14, Link);
+        a.Load(12, Cycles);
+        a.Load(0, 60);
+        a.Load(1, Flags);
+        a.Put(0xe1dee0b8);          // ldrh lr,[lr,#8]
+        a.Put(0xe04cc00e);          // sub r12,r12,lr
+        a.RestoreFlags(1);
+        a.B(s.dispatch);
     }
     s.loadMulti = slow(CMulti, true);
     s.storeMulti = s.loadMulti;
@@ -974,6 +1161,15 @@ inline u32 LoadStub(const Stubs &stubs, u32 addr, u32 kind) {
     return stubs.load;
 }
 
+// The same for a store of a register, which is wanted in r1. Zero if there is none.
+inline u32 StoreStub(const Stubs &stubs, u32 addr, u32 kind) {
+    if (addr - 0x04000280 < 0x40 && (kind == Access::Word || kind == Access::Half))
+        return stubs.mathStore[kind == Access::Half];
+    if (addr - 0x04000400 < 0x1cc && kind == Access::Word)
+        return stubs.command;
+    return 0;
+}
+
 // "met" is the address of the ARM9 that asks for the code, or 0.
 inline void EmitSlow(Assembler &a, const Stubs &stubs, const Site &place, u32 met) {
     Site s = place;
@@ -1003,8 +1199,8 @@ inline void EmitSlow(Assembler &a, const Stubs &stubs, const Site &place, u32 me
         a.Store(14, Flags);
     a.Move(0, s.addr);
     u32 to = s.multi ? stubs.loadMulti : s.load ? LoadStub(stubs, met, kind) : stubs.store;
-    if (!s.multi && !s.load && rd != 15 && met - 0x04000280 < 0x40 && (kind == Access::Word || kind == Access::Half)) {
-        to = stubs.mathStore[kind == Access::Half];
+    if (const u32 quick = s.multi || s.load || rd == 15 ? 0 : StoreStub(stubs, met, kind)) {
+        to = quick;
         if (HostOf(rd) < 0)
             a.Load(1, rd * 4);
         else
@@ -1314,6 +1510,7 @@ struct Block {
 //   bool Fetch(u32 addr, bool thumb, u32 &op)   guest code, no side effects
 //   bool Constant(u32 addr, u32 &value)         literal that may be folded
 //   Port Find(u32 addr, u32 kind, u32 count, bool load)   device registers
+//   BiosTable Service(u32 number)   see Translator::Call
 //   u32 CodeCost(u32 pc, bool thumb)
 //   u32 JumpCost(u32 target)
 //   u32 DataCost(u32 code, u32 kind, u32 count, bool load, bool known, u32 address)
@@ -1373,9 +1570,14 @@ public:
             a.BL(Stub(v5 && hook == Routine::Send ? stubs.send : stubs.special));
             a.Put(pc);
             const u32 code = env.CodeCost(pc, false);
-            a.Put(u32(hook) | ((hook == Routine::Card ? 8 : 4) * code + env.JumpCost(pc) +
-                               (hook == Routine::Card ? 2 * env.DataCost(code, Access::Word, 1, true, true, 0x04000000)
-                                                      : 0)) << 8);
+            u32 round = 4 * code + env.JumpCost(pc);
+            if (hook == Routine::Card)
+                round += 4 * code + 2 * env.DataCost(code, Access::Word, 1, true, true, 0x04000000);
+            else if (hook == Routine::Copy16 || hook == Routine::Clear16)
+                round += env.DataCost(code, Access::Half, 1, false, true, known[1].value) - code;
+            if (hook == Routine::Copy16)
+                round += env.DataCost(code, Access::Half, 1, true, true, known[0].value);
+            a.Put(u32(hook) | round << 8);
             a.Put(u32(Action::Hook) << 16);
             for (int i = 0; i < 16; ++i)
                 known[i].valid = false;
@@ -1755,7 +1957,15 @@ private:
             if (f.flags)
                 a.Store(1, Flags);
             a.Move(0, f.addr);
-            a.BL(Stub(f.kind == Fix::SlowLoad ? LoadStub(stubs, f.target, f.access) : stubs.store));
+            u32 to = f.kind == Fix::SlowLoad ? LoadStub(stubs, f.target, f.access) : stubs.store;
+            if (const u32 quick = f.kind == Fix::SlowLoad || f.rd == 15 ? 0 : StoreStub(stubs, f.target, f.access)) {
+                to = quick;
+                if (HostOf(f.rd) < 0)
+                    a.Load(1, f.rd * 4);
+                else
+                    a.Move(1, HostOf(f.rd));
+            }
+            a.BL(Stub(to));
             a.Put(f.pc);
             a.Put(Access::Pack(f.cost, f.rd, f.access) | f.list << 20);
             if (f.kind == Fix::SlowLoad && f.rd != 15) {
@@ -1857,7 +2067,29 @@ private:
             const u32 skip = Skip(i);
             a.SaveFlags(1);
             a.Store(1, Flags);
-            Special(i);
+            switch (ActionOf(i.op)) {
+            case Action::ReadSaved:
+            case Action::WriteSaved:
+                Saved(i);
+                break;
+            case Action::Call:
+                Call(i);
+                break;
+            case Action::Return: {
+                const bool same = (i.op & 0x0fffffff) == 0x01b0f00e; // movs pc,lr
+                if (same || (i.op & 0x0fffffff) == 0x025ef004) {      // subs pc,lr,#4
+                    a.Load(0, 14 * 4);
+                    if (!same)
+                        a.Put(0xe2400004);
+                    Special(i, stubs.back);
+                    break;
+                }
+                Special(i);
+                break;
+            }
+            default:
+                Special(i);
+            }
             Join(skip);
             if (!Jumps(i))
                 return true;
@@ -1884,11 +2116,85 @@ private:
             a.Fix(site);
     }
 
-    void Special(const Instr &i) {
-        a.BL(Stub(stubs.special));
+    void Special(const Instr &i) { Special(i, stubs.special); }
+    void Special(const Instr &i, u32 stub) {
+        a.BL(Stub(stub));
         a.Put(i.pc | u32(thumb));
         a.Put(i.op);
         a.Put(cost | u32(ActionOf(i.op)) << 16);
+    }
+
+    unsigned Operand(const Instr &i) {
+        if (!(i.op & (1 << 25)))
+            return Use(i, i.op & 15, 0);
+        const u32 rot = (i.op >> 7) & 30, imm = i.op & 255;
+        Constant(0, rot ? imm >> rot | imm << (32 - rot) : imm);
+        return 0;
+    }
+    // MRS and MSR of the SPSR. The flags are in the frame.
+    void Saved(const Instr &i) {
+        const bool read = ActionOf(i.op) == Action::ReadSaved;
+        const u32 rd = (i.op >> 12) & 15, fields = (i.op >> 16) & 15;
+        if (read ? rd == 15 : fields != 15 && fields != 9) {
+            Special(i);
+            return;
+        }
+        a.Load(1, Ctx);
+        a.Load(0, Cpsr);
+        a.Put(0xe200000f);              // and r0,r0,#15
+        a.Put(0xe0811100);              // add r1,r1,r0,lsl #2
+        a.Put(0xe5911000 | CBank);      // ldr r1,[r1,#..]
+        a.Put(0xe3510000);              // cmp r1,#0
+        const u32 none = a.B(0, 0);
+        if (read) {
+            const unsigned h = Dest(rd, 0);
+            a.Put(0xe5910008 | h << 12);
+            Commit(rd, h);
+        } else {
+            const unsigned v = Operand(i);
+            if (fields == 15) {
+                a.Put(0xe380e010 | v << 16);    // orr lr,v,#16
+            } else {
+                a.Put(0xe591e008);              // ldr lr,[r1,#8]
+                a.Put(0xe02ee000 | v);          // eor lr,lr,v
+                a.Put(0xe3cee0ff);              // bic lr,lr,#0xff
+                a.Put(0xe3cee4ff);              // bic lr,lr,#0xff000000
+                a.Put(0xe02ee000 | v);
+                a.Put(0xe38ee010);              // orr lr,lr,#16
+            }
+            a.Put(0xe581e008);                  // str lr,[r1,#8]
+        }
+        if (i.live) {
+            a.Load(1, Flags);
+            a.RestoreFlags(1);
+        }
+        const u32 over = a.B(0);
+        a.Fix(none);
+        Special(i);
+        a.Fix(over);
+    }
+    // SWI. Sound drivers use two tables of the ARM7 BIOS for every channel.
+    void Call(const Instr &i) {
+        const BiosTable t = env.Service(thumb ? i.op & 255 : i.op >> 16 & 255);
+        if (t.size) {
+            u32 enc = 0;
+            Assembler::Immediate(t.size, enc);
+            a.Put(0xe3500000 | HostOf(0) << 16 | enc); // cmp r0,#size
+            const u32 other = a.B(0, 2);
+            Constant(1, t.host);
+            if (t.half) {
+                a.Put(0xe0811080 | HostOf(0));          // add r1,r1,r0,lsl #1
+                a.Put(0xe1d100b0 | HostOf(0) << 12);
+            } else {
+                a.Put(0xe7d10000 | HostOf(0) << 12 | HostOf(0));
+            }
+            Constant(HostOf(1), t.base);
+            a.Load(1, Flags);
+            a.RestoreFlags(1);
+            Leave((i.pc + i.size) | u32(thumb), 15, false, t.cost);
+            a.Fix(other);
+        }
+        Special(i);
     }
 
     // MSR CPSR_c without a mode change only touches the interrupt masks.
@@ -1897,14 +2203,7 @@ private:
         const u32 skip = Skip(i);
         a.SaveFlags(1);
         a.Store(1, Flags);
-        unsigned src;
-        if (i.op & (1 << 25)) {
-            const u32 rot = (i.op >> 7) & 30, imm = i.op & 255;
-            Constant(0, rot ? imm >> rot | imm << (32 - rot) : imm);
-            src = 0;
-        } else {
-            src = Use(i, i.op & 15, 0);
-        }
+        const unsigned src = Operand(i);
         a.Load(14, Cpsr);
         a.Put(0xe020100e | src << 16);  // eor r1,src,lr
         a.Put(0xe311000f);              // tst r1,#15
@@ -1943,7 +2242,8 @@ private:
         a.B(Stub(stubs.exit));
         a.Fix(other);
         a.Fix(user);
-        Special(i);
+        a.Move(0, src);
+        Special(i, i.op & (3 << 17) ? stubs.special : stubs.mode);
         Join(skip);
         Leave(next, 15, false);
     }

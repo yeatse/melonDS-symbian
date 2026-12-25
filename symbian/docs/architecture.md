@@ -53,10 +53,14 @@ register numbers. The interpreter handles what is rare.
   integers (`math_unit.h`), including division by zero, overflow and wide quotients.
 - **Geometry commands** wait in a buffer until the program touches a related
   register, VBlank comes near or a DMA starts (`Queue`, `Drain`, `Ordered`).
-  This keeps core code and translated code from evicting each other.
+  This keeps core code and translated code from evicting each other. A write to
+  a port of the engine joins them as a packed command (`Stubs::command`).
+- **Interrupts** of the DS library change the mode and the saved status all the
+  time. Shared stubs exchange the banked registers; C++ only helps with user
+  mode, FIQ and a request that is taken at once.
 - **Library functions.** `Recognize` finds functions of the NitroSDK by their
-  code: waking a thread queue, copying and clearing memory, sending geometry.
-  `list_sender.h` takes over `MI_SendGXCommandAsync` and passes a whole display
+  code: waking a thread queue, copying and clearing memory or sprites, sending geometry.
+  `list_sender.h` takes over `MI_SendGXCommandAsync` and its `Fast` variant and passes a whole display
   list to `GPU3D::FeedList`; `CardLoop` copies cartridge data. The guest time is
   still charged. A function that does not match exactly is translated as usual.
 
