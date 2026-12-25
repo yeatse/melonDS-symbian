@@ -1140,6 +1140,26 @@ void GPU::MapVRAM_I(u32 bank, u8 cnt) noexcept
 
 
 #ifdef MELONDS_NDS_ONLY
+void GPU::WritePaletteBlock(u32 addr, const void* src, u32 bytes) noexcept
+{
+    Sync();
+    addr &= 0x7FF;
+    memcpy(&Palette[addr], src, bytes);
+    // The first color of each engine has a bit of its own.
+    if (!(addr & 0x3FE)) PaletteDirty |= 0x10 << (addr / VRAMDirtyGranularity);
+    if ((addr & 0x3FE) || bytes > 2)
+        for (u32 i = addr / VRAMDirtyGranularity; i <= (addr + bytes - 1) / VRAMDirtyGranularity; i++)
+            PaletteDirty |= 1 << i;
+}
+
+void GPU::WriteOAMBlock(u32 addr, const void* src, u32 bytes) noexcept
+{
+    Sync();
+    addr &= 0x7FF;
+    memcpy(&OAM[addr], src, bytes);
+    OAMDirty |= 1 << (addr / 1024);
+}
+
 void GPU::WriteVRAMBlock(u32 addr, const void* src, u32 bytes) noexcept
 {
     Sync();
@@ -1320,6 +1340,9 @@ void GPU::RunSteps(u64 until) noexcept
     Stepping = true;
     while (StepTime <= until)
     {
+#ifdef __SYMBIAN32__
+        if (StepKind == LCD_StartHBlank && SkipLines(until)) continue;
+#endif
         switch (StepKind)
         {
         case LCD_StartHBlank: StartHBlank(StepLine); break;
@@ -1332,6 +1355,45 @@ void GPU::RunSteps(u64 until) noexcept
     }
     Stepping = false;
 }
+
+#ifdef __SYMBIAN32__
+// Several lines at once on which nothing happens and which look like the one
+// before. Does the same as StartHBlank and StartScanline for each of them.
+bool GPU::SkipLines(u64 until) noexcept
+{
+    const u32 line = StepLine;
+    if (Unsettled || VCountOverride || RunFIFO || VCount != line) return false;
+    const u32 end = line < 191 ? 191 : line < 194 ? 0 : line < 215 ? 215 : line == 215 ? 0 : 261;
+    const u64 first = StepTime + (LINE_CYCLES - HBLANK_CYCLES); // start of the next line
+    if (end <= line + 1 || until < first + LINE_CYCLES) return false;
+    const u32 count = (u32)std::min<u64>(end - line, (until - first) / LINE_CYCLES + 1), last = line + count;
+    if (line < 191)
+    {
+        if (NDS.DMAsInMode(0, 0x02) || NDS.DMAsInMode(0, 0x03) || !Rend->SkipLines(line, count)) return false;
+    }
+    else
+    {
+        GPU2D_A.UpdateWindows(line + 1, last);
+        GPU2D_B.UpdateWindows(line + 1, last);
+    }
+    GPU2D_A.StepReference(count);
+    GPU2D_B.StepReference(count);
+    if (HBlankMuted && (DispStat[0] & (1<<4))) MutedCycles += HBlankMuted * count;
+    else SetHBlankIRQ();
+    if (DispStat[1] & (1<<4)) NDS.SetIRQ(1, IRQ_HBlank);
+    VCount = last;
+    for (u32 cpu = 0; cpu < 2; cpu++)
+    {
+        DispStat[cpu] &= ~(1<<1 | 1<<2);
+        if (VMatch[cpu] <= line || VMatch[cpu] > last) continue;
+        SetDispStatIRQ(cpu, 2);
+        if (VMatch[cpu] != last) DispStat[cpu] &= ~(1<<2);
+    }
+    StepTime += u64(count) * LINE_CYCLES;
+    StepLine = last;
+    return true;
+}
+#endif
 
 void GPU::Sync() noexcept
 {
@@ -1386,8 +1448,8 @@ u64 GPU::NextNotable() noexcept
     HBlankMuted = 0;
     if (StepKind == LCD_FinishFrame) return StepTime;
     const u32 line = VCount;
-    // Someone plays with the line counter, or the drawing itself needs care
-    if (VCountOverride || CaptureEnable || RunFIFO || line > 262 ||
+    // Someone plays with the line counter, or the display needs a transfer
+    if (VCountOverride || RunFIFO || line > 262 ||
         StepLine != (StepKind == LCD_StartHBlank ? line : line + 1))
         return StepTime;
     // Games leave the HBlank interrupt on in DISPSTAT but off in IE.

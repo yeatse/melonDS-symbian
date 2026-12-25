@@ -20,6 +20,8 @@ const melonDS::u16 *SpriteState(unsigned engine, unsigned &disp);
 bool Line(unsigned engine, unsigned line, const melonDS::u32 *sprites, const melonDS::u8 *window);
 // Appends a line without any new state to the batches of both engines.
 bool SkipLine(unsigned line);
+// Also moves the windows of both engines on to the line behind these.
+bool SkipLines(unsigned line, unsigned count);
 // This frame captures engine A on the GPU; the VRAM bank is out of date.
 bool Capturing();
 // Whether a complete capture of this VRAM bank exists only on the GPU.

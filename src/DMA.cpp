@@ -639,6 +639,15 @@ u32 DMA::Copy9(u32 units, u32 shift) noexcept
 #endif
                 bytes = std::min(bytes, 4096 - (dst & 4095));
                 break;
+            case 0x05:
+            case 0x07:
+                bytes = std::min(bytes, 1024 - (dst & 1023));
+                if (NDS.PowerControl9 & (dst & 0x400 ? 1<<9 : 1<<1))
+                {
+                    if (dst >> 24 == 5) NDS.GPU.WritePaletteBlock(dst, from, bytes);
+                    else NDS.GPU.WriteOAMBlock(dst, from, bytes);
+                }
+                return bytes >> shift;
             case 0x06:
                 bytes = std::min(bytes, 0x4000 - (dst & 0x3FFF));
                 NDS.GPU.WriteVRAMBlock(dst, from, bytes);

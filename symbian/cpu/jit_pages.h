@@ -10,7 +10,9 @@ using namespace melonDS;
 // notebook is indexed by offset in the physical allocation, never by guest
 // virtual page. Multiple writes coalesce until a fetch observes the page.
 struct CodePage {
-    u32 dirty, serial;
+    // Somebody relies on the contents of a watched page. The first store ends
+    // that and changes the serial number.
+    u32 watched, serial;
     u32 code; // one bit for each 128 bytes that hold translated code
 };
 struct CodePages {
@@ -48,6 +50,8 @@ extern u32 generation[2];
 namespace melonDS { class ARMv5; }
 namespace belle::rec {
 void Overwrite(unsigned page, melonDS::u32 granules);
+void Watch(unsigned page);
+void Unwatch(unsigned page);
 // Cycles that the ARM9 would spend on this interrupt now without any effect,
 // or 0 if its handler would do something.
 melonDS::u32 Unmoved(melonDS::ARMv5 &cpu, melonDS::u32 irq);
@@ -55,12 +59,27 @@ melonDS::u32 Unmoved(melonDS::ARMv5 &cpu, melonDS::u32 irq);
 namespace belle::jit {
 // Every store of the core to memory that can hold code ends up here.
 inline void Touch(CodePage &page, u32 addr, u32 bytes = 4) {
-    page.dirty = 1;
+    if (__builtin_expect(page.watched, 0))
+        rec::Unwatch(&page - reinterpret_cast<CodePage *>(&pages));
     if (__builtin_expect(page.code, 0)) {
         const u32 first = (addr & 4095) >> 7, end = ((addr & 4095) + bytes - 1) >> 7, last = end < 32 ? end : 31;
         const u32 mask = (~0u << first) & (~0u >> (31 - last));
         if (page.code & mask)
             rec::Overwrite(&page - reinterpret_cast<CodePage *>(&pages), mask);
     }
+}
+// The serial numbers of the pages behind some words of main RAM, which are
+// watched from now on if "watch" is set. Zero if they lie elsewhere.
+template <class DS> u32 Stamp(DS &ds, const u32 *words, u32 count, bool watch) {
+    const auto at = reinterpret_cast<uintptr_t>(words) - reinterpret_cast<uintptr_t>(ds.MainRAM);
+    if (at > ds.MainRAMMask)
+        return 0;
+    u32 sum = 1;
+    for (u32 n = at >> 12, last = (at + 4 * count - 1) >> 12; n <= last; ++n) {
+        if (watch && !pages.main[n].watched)
+            rec::Watch(n);
+        sum += pages.main[n].serial;
+    }
+    return sum;
 }
 } // namespace belle::jit

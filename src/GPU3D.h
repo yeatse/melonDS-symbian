@@ -249,6 +249,7 @@ private:
     bool CanKeep(DisplayList& list) noexcept;
     bool NoteBox(const DisplayList& list, u32 part, GeoState& state, u32& nearW, s32& depth) noexcept;
     static DisplayList* Lists() noexcept;
+    void ForgetLists() noexcept;
     void SweepMeshes() noexcept;
     void SubmitPolygon(Vertex* const* source, u32 beyond) noexcept;
     void SortPolygons() noexcept;

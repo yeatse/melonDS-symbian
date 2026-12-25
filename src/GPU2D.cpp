@@ -673,15 +673,15 @@ void GPU2D::UpdateRegistersPostDraw(bool reset)
     }
 }
 
-void GPU2D::StepReference()
+void GPU2D::StepReference(u32 lines)
 {
     if (!Enabled || !(LayerEnable & 12)) return;
     for (int i = 0; i < 2; i++)
     {
         if (!(LayerEnable & (4<<i)))
             continue;
-        BGXRef[i] += BGRotB[i];
-        BGYRef[i] += BGRotD[i];
+        BGXRef[i] += BGRotB[i] * (s32)lines;
+        BGYRef[i] += BGRotD[i] * (s32)lines;
     }
 }
 
@@ -696,6 +696,23 @@ void GPU2D::UpdateWindows(u32 line)
     else if (line == Win0Coords[2]) Win0Active |=  0x1;
     if (line == Win1Coords[3])      Win1Active &= ~0x1;
     else if (line == Win1Coords[2]) Win1Active |=  0x1;
+}
+
+void GPU2D::UpdateWindows(u32 first, u32 last)
+{
+    if (!Enabled) return;
+    // The last of these lines whose low byte is "at", or -1
+    const auto find = [=](u32 at) {
+        const s32 line = (s32)(at + ((last - at) & ~0xFFu));
+        return last >= at && line >= (s32)first ? line : -1;
+    };
+    const auto update = [&](const u8* coords, u8& active) {
+        const s32 on = find(coords[2]), off = find(coords[3]);
+        if (off >= 0 && off >= on) active &= ~0x1;
+        else if (on >= 0) active |= 0x1;
+    };
+    update(Win0Coords, Win0Active);
+    update(Win1Coords, Win1Active);
 }
 
 void GPU2D::CalculateWindowMask(u8* windowMask, const u8* objWindow)

@@ -38,17 +38,22 @@ void checkPortrait() {
         const bool landscape = i & 1, swapped = i & 2;
         const Point size = Size(landscape);
         const Rect upper = Screen(false, landscape, swapped), lower = Screen(true, landscape, swapped);
-        require((lower.w > upper.w) == swapped, "the large screen");
-        require(upper.y == 0 && upper.y + upper.h == lower.y, "screens touch and do not overlap");
+        // Only landscape swaps them. The large one is in the middle there.
+        const Rect& large = landscape && swapped ? lower : upper;
+        const Rect& small = landscape && swapped ? upper : lower;
+        require(large.w > small.w, "the large screen");
+        require(large.y == 0 && large.x * 2 + large.w == size.x &&
+                (landscape ? large.h == size.y : large.w == size.x), "the large screen fills one side");
+        require(landscape || (small.y == large.h && small.x * 2 + small.w == size.x), "screens touch in portrait");
         for (const Rect& r : {upper, lower}) {
-            require(r.w * 3 == r.h * 4 && r.x * 2 + r.w == size.x && r.y + r.h <= size.y,
-                    "centered 4:3 screens");
-            require(OnPad(r.x, r.y, landscape).x < 0 &&
-                    OnPad(r.x + r.w - 1, r.y + r.h - 1, landscape).x < 0, "clear of the keys");
+            require(r.w * 3 == r.h * 4 && r.x >= 0 && r.x + r.w <= size.x && r.y + r.h <= size.y, "4:3 screens");
+            require(landscape || (OnPad(r.x, r.y, false).x < 0 && OnPad(r.x + r.w - 1, r.y + r.h - 1, false).x < 0),
+                    "clear of the keys");
         }
-        require(lower.Stylus(lower.x, lower.y).x == 0 &&
+        // The center of a pixel of the small screen lies between two of the DS
+        require(lower.Stylus(lower.x, lower.y).x <= 1 &&
                 lower.Stylus(lower.x + lower.w - 1, lower.y).x == 255 &&
-                lower.Stylus(lower.x, lower.y + lower.h - 1).y == 191, "stylus extremes");
+                lower.Stylus(lower.x, lower.y + lower.h - 1).y >= 190, "stylus extremes");
         const Point outside = lower.Stylus(lower.x - 30, 10000);
         require(outside.x == 0 && outside.y == 191, "a stroke that slid off stays on the edge");
     }

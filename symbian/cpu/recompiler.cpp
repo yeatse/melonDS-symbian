@@ -203,7 +203,7 @@ template <class CPU> void Fill(CPU &cpu, u32 addr) {
     u32 owner = 0xffff;
     if (auto *p = jit::pages.Locate(cpu.NDS, r ? r : w)) {
         owner = p - Page(0);
-        if (p->code)
+        if (p->code | p->watched)
             w = nullptr;
     }
     if (core.count == 4096)
@@ -1704,6 +1704,31 @@ u32 Unmoved(ARMv5 &cpu, u32 irq) {
     return count ? count * 2 + 40 : 0;
 }
 
+// Calls f(core, page) for every place where a CPU sees this page of main RAM.
+template <class F> void Mirrors(unsigned index, F f) {
+    auto &nds = cores[0].cpu->NDS;
+    const u32 host = u32(nds.MainRAM) + (index << 12);
+    for (Core &core : cores)
+        for (u32 page = 0x2000 + index; page < 0x3000; page += (nds.MainRAMMask + 1) >> 12)
+            if (core.Read(page) == host - (page << 12))
+                f(core, page);
+}
+// Stores to a watched page of main RAM take the slow way, like those next to code.
+void Watch(unsigned index) {
+    Page(index)->watched = 1;
+    Mirrors(index, [](Core &core, u32 page) { core.Write(page) = 0; });
+}
+void Unwatch(unsigned index) {
+    jit::CodePage &page = *Page(index);
+    page.watched = 0;
+    ++page.serial;
+    if (!page.code)
+        Mirrors(index, [](Core &core, u32 page) {
+            if (&core == &cores[1] || Writable(static_cast<ARMv5 &>(*core.cpu), page))
+                core.Write(page) = core.Read(page);
+        });
+}
+
 void Overwrite(unsigned index, u32 granules) {
     auto *page = Page(index);
     u32 *link = &pageList[index];
@@ -1839,8 +1864,12 @@ void Stop() {
     User::SetExceptionHandler(nullptr, 0);
     // The next game is copied to memory before Start. Its writes must not
     // look up blocks of this one.
-    for (u32 i = 0; i < PageCount; ++i)
+    for (u32 i = 0; i < PageCount; ++i) {
         Page(i)->code = 0;
+        if (Page(i)->watched)
+            ++Page(i)->serial;
+        Page(i)->watched = 0;
+    }
     tableChunk.Close();
     arenaChunk.Close();
 }

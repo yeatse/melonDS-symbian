@@ -46,6 +46,7 @@ public:
     void DrawScanline(u32 line) override;
 #ifdef __SYMBIAN32__
     bool SkipLine(u32 line) override { return belle::compose::SkipLine(line); }
+    bool SkipLines(u32 line, u32 count) override { return belle::compose::SkipLines(line, count); }
 #endif
     void DrawSprites(u32 line) override;
 

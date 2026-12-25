@@ -297,6 +297,9 @@ public:
 #ifdef MELONDS_NDS_ONLY
     // Same as a sequence of ARM9 writes that stays inside 16 KiB
     void WriteVRAMBlock(u32 addr, const void* src, u32 bytes) noexcept;
+    // Within the 1 KB of one engine
+    void WritePaletteBlock(u32 addr, const void* src, u32 bytes) noexcept;
+    void WriteOAMBlock(u32 addr, const void* src, u32 bytes) noexcept;
 #endif
 
     template<typename T>
@@ -650,6 +653,7 @@ public:
     // A step may have become important.
     void Replan() noexcept;
     void LineEvent(u32) noexcept;
+    bool SkipLines(u64 until) noexcept;
     // Tells the scheduler about the next step, whatever it is, for savestates.
     void ExposeStep() noexcept;
     void RestoreStep() noexcept;
@@ -962,6 +966,8 @@ public:
     virtual void DrawScanline(u32 line) = 0;
     // Extends the batch of the previous line, if this one is the same.
     virtual bool SkipLine(u32 line) { return false; }
+    // The same for several lines, and moves the windows on to the line behind them
+    virtual bool SkipLines(u32 line, u32 count) { return false; }
     virtual void DrawSprites(u32 line) = 0;
 
     virtual void Start3DRendering() { Rend3D->RenderFrame(); }

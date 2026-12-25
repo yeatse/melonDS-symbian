@@ -27,6 +27,7 @@
 #include "GPU3D.h"
 #ifdef __SYMBIAN32__
 #include "../symbian/cpu/math_unit.h"
+#include "../symbian/cpu/jit_pages.h"
 #endif
 
 namespace melonDS
@@ -330,8 +331,7 @@ void GPU3D::Reset() noexcept
 
     memset(TempVertexBuffer, 0, sizeof(TempVertexBuffer));
 #ifdef MELONDS_NDS_ONLY
-    HiddenWords = 0;
-    CurList = nullptr;
+    ForgetLists();
     LatchAttributes();
     DirtyClipMatrix();
     TexGenVertex = false;
@@ -366,6 +366,10 @@ void GPU3D::Reset() noexcept
 void GPU3D::DoSavestate(Savestate* file) noexcept
 {
     file->Section("GP3D");
+
+#ifdef MELONDS_NDS_ONLY
+    if (!file->Saving) ForgetLists(); // the memory changes without a store
+#endif
 
     CmdFIFO.DoSavestate(file);
     CmdPIPE.DoSavestate(file);
@@ -3336,6 +3340,11 @@ struct GPU3D::DisplayList
     bool Known;  // the fields above are valid
     u8 Misses;
     u8 Repeats;  // times in a row that it came unchanged
+    // While its memory is watched, the sum of the serial numbers tells whether
+    // it is still the same. After a store it takes longer each time until the
+    // memory is watched again.
+    u32 Stamp;
+    u16 Wait, Patience;
     bool Refused; // cannot be a mesh
     GeoMesh* Mesh;
 };
@@ -3637,10 +3646,27 @@ bool GPU3D::NoteBox(const DisplayList& list, u32 part, GeoState& state, u32& nea
 // Called at the start of a list. Its length is known from an earlier frame.
 bool GPU3D::SkipList(DisplayList& list) noexcept
 {
+    bool same = list.Known, watched = false, settled = same && list.Repeats >= 60;
+#ifdef __SYMBIAN32__
+    if (!same) list.Stamp = 0;
+    else if (list.Stamp)
+    {
+        watched = belle::jit::Stamp(NDS, list.Words, list.Count, false) == list.Stamp;
+        if (!watched)
+        {
+            list.Stamp = 0;
+            list.Patience = list.Wait = std::min(list.Patience * 2 + 8, 2048);
+            settled = false;
+        }
+    }
+    else if (list.Repeats >= 2 && (!list.Wait || !--list.Wait))
+    {
+        list.Stamp = belle::jit::Stamp(NDS, list.Words, list.Count, true);
+        settled = false; // read all of it once more
+    }
+#endif
     // A list that never changes only gets a glance at a quarter of it.
-    bool same = list.Known;
-    const bool settled = same && list.Repeats >= 60;
-    for (u32 i = settled ? MeshFrame & 3 : 0, end = settled ? i + 1 : 4; i < end; i++)
+    for (u32 i = settled ? MeshFrame & 3 : 0, end = settled ? i + 1 : 4; i < end && !watched; i++)
     {
         const u32 from = list.Count * i >> 2;
         const u32 sum = Checksum(list.Words + from, (list.Count * (i + 1) >> 2) - from);
@@ -3660,6 +3686,7 @@ bool GPU3D::SkipList(DisplayList& list) noexcept
         list.Known = true;
         list.Closed = list.Refused = false;
         list.Repeats = 0;
+        list.Stamp = 0;
         list.Mesh = nullptr;
         list.Colored = list.Lit = list.Textured = 0;
         if (list.Misses <= 8 || !(list.Misses & 7)) list.Closed = AnalyzeList(list);
@@ -3778,6 +3805,13 @@ GPU3D::DisplayList* GPU3D::Lists() noexcept
 {
     static DisplayList lists[2 << ListBits];
     return lists;
+}
+
+void GPU3D::ForgetLists() noexcept
+{
+    CurList = nullptr;
+    HiddenWords = 0;
+    for (u32 i = 0; i < 2 << ListBits; i++) Lists()[i] = {};
 }
 
 // The libraries of most games send a list in pieces of a few hundred bytes.

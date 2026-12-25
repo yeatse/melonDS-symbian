@@ -2095,11 +2095,12 @@ const u16 *SpriteState(unsigned e, unsigned &disp) {
 bool Line(unsigned engine, unsigned line, const u32 *sprites, const u8 *window) {
     return mix && mix->Line(engine, line, sprites, window);
 }
-bool SkipLine(unsigned y) {
+bool SkipLine(unsigned y) { return SkipLines(y, 0); }
+bool SkipLines(unsigned y, unsigned count) {
     if (!mix)
         return false;
     Strip &a = mix->side[0], &b = mix->side[1];
-    const GPU &gpu = mix->gpu;
+    GPU &gpu = mix->gpu;
     if (!a.steady || !b.steady || a.to != y || b.to != y || a.from == y || b.from == y ||
         gpu.PaletteDirty)
         return false;
@@ -2107,12 +2108,21 @@ bool SkipLine(unsigned y) {
     const u32 objects = (a.reg.enable >> 4 & 1) | (b.reg.enable >> 3 & 2);
     if ((gpu.PendingLayers & (u32(a.tiled) | u32(b.tiled) << 1 | objects << 2)) || (gpu.OAMDirty & objects))
         return false;
-    if (a.reg.disp & 0xe000)
-        mix->Windows(0, y, nullptr);
-    if (b.reg.disp & 0xe000)
-        mix->Windows(1, y, nullptr);
-    a.to = b.to = y + 1;
-    a.rendered[y] = b.rendered[y] = 1;
+    const u32 end = y + std::max(count, 1u);
+    for (u32 n = 0; n < 2; ++n) {
+        Strip &s = mix->side[n];
+        GPU2D &engine = n ? gpu.GPU2D_B : gpu.GPU2D_A;
+        if (s.reg.disp & 0xe000)
+            for (u32 line = y; line < end; ++line) {
+                mix->Windows(n, line, nullptr);
+                if (count)
+                    engine.UpdateWindows(line + 1);
+            }
+        else if (count)
+            engine.UpdateWindows(y + 1, end);
+        s.to = end;
+        memset(&s.rendered[y], 1, end - y);
+    }
     return true;
 }
 void Finish() {

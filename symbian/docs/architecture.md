@@ -15,9 +15,9 @@ progress of a game, never frame checksums against upstream.
   moment it raises an interrupt for it (`RunSlices`, `ARM9Woken`). Timers the
   ARM7 starts are handled inside its part of the slice.
 - The LCD does not schedule every HBlank and line. `GPU::NextNotable` returns
-  the next step anybody cares about (VBlank, a line match, HBlank DMA, a
-  capture), and `GPU::Sync` catches up before an access to video memory,
-  palettes, OAM or GPU registers.
+  the next step anybody cares about (VBlank, a line match, HBlank DMA),
+  and `GPU::Sync` catches up before an access to video memory, palettes, OAM or
+  GPU registers. `GPU::SkipLines` takes lines that look alike in one step.
   **New code that changes the picture must call `Sync` first; new code that
   depends on the time of a line must be known to `NextNotable`.**
 - Some games leave the HBlank interrupt on although its handler only walks an
@@ -84,7 +84,9 @@ The GPU of the phone has hard limits that the compiler does not report. See
 ### 3D
 
 Most display lists come again unchanged in every frame. `GPU3D::SkipList`
-recognizes them by a checksum and leaves out those that are out of view.
+recognizes them by a checksum and leaves out those that are out of view. The
+pages of an unchanged list are watched like those with translated code
+(`jit::Stamp`): without a store to them the list is not read again.
 Visible ones become a `GeoMesh`: `meshes.h` keeps their vertices in a GL
 buffer, and the GPU transforms and lights them. A frame only notes the matrices
 and the light (`GeoState`), of which 16 fit into the uniforms at once. Each
