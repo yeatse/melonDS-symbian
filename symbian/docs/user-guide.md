@@ -87,6 +87,6 @@ The driver of the 808 can accept a shader, fail at its first draw, and hang the
 whole phone when more work follows. So such a build draws each new shader once
 before the library opens, which takes a few seconds. If one fails, or did not come back the last time, the program
 writes `badshader.txt` and ends, at every start until the shader changes or
-`gpu.txt` is deleted. A GL error during a game saves the game and exits.
+`gpu.txt` is deleted.
 
 To report a problem, copy `log.txt`, `gpu.txt` and, if present, `badshader.txt`.

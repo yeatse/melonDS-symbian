@@ -121,7 +121,9 @@ dirty flags of video memory, and collects lines with equal registers into a
 batch. `layers.h` has a small shader for each kind of layer, and one with
 windows, mosaic and extended palettes. `Mixer::Compose` draws from back to
 front. The alpha of the target tells whether a pixel is a second target for
-blending, so blending and brightness run in hardware. Layers under an opaque
+blending, so blending and brightness run in hardware. The driver compiles a
+program again for each blend state and seems to keep four results, so
+`layers::States` spreads the states over several programs. Layers under an opaque
 one are left out, and an unchanged screen is reused. An `Area`
 (one bit per tile) limits object passes to what the objects cover. A picture is
 always composed whole.

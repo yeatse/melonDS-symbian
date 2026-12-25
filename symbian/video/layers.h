@@ -3,6 +3,7 @@
 #include "../app/display.h"
 #include "guard.h"
 #include <GLES2/gl2.h>
+#include <cstring>
 #include <string>
 
 // One small shader per kind of layer. The compiler of the phone runs out of
@@ -192,10 +193,26 @@ void main() {
 }
 )";
 
+enum Uniform : unsigned { Map, Origin, Scroll, Bounds, Pitch, Tone, Part, Gate, Extra, Uniforms };
+struct Values {
+    float of[Uniforms][4]{};
+    void Set(Uniform u, float x, float y = 0, float z = 0, float w = 0) {
+        float *v = of[u];
+        v[0] = x;
+        v[1] = y;
+        v[2] = z;
+        v[3] = w;
+    }
+};
+// The GPU has no blending hardware, so the driver compiles a program again for
+// each blend state and color mask. The Nokia 808 seems to keep four results: a
+// program with five states in a frame was compiled five times in every frame,
+// which took 80 ms. So each group of states has a program of its own.
+enum States : unsigned { Plain, Rest, Sum, Groups };
 struct Program {
-    bool ready = false;
     GLuint name = 0;
-    GLint map, origin, scroll, bounds, pitch, tone, part, gate, extra;
+    GLint at[Uniforms];
+    Values sent;
     ~Program() {
         if (name)
             glDeleteProgram(name);
@@ -215,21 +232,30 @@ struct Program {
         glUseProgram(name);
         int unit = 0;
         for (const char *sampler : {"tiles", "palette", "objects", "masks", "scene", "colors", "cutouts"}) {
-            const GLint at = glGetUniformLocation(name, sampler);
-            if (at >= 0)
-                glUniform1i(at, unit);
+            const GLint place = glGetUniformLocation(name, sampler);
+            if (place >= 0)
+                glUniform1i(place, unit);
             ++unit;
         }
-        map = glGetUniformLocation(name, "map");
-        origin = glGetUniformLocation(name, "origin");
-        scroll = glGetUniformLocation(name, "scroll");
-        bounds = glGetUniformLocation(name, "bounds");
-        pitch = glGetUniformLocation(name, "pitch");
-        tone = glGetUniformLocation(name, "tone");
-        part = glGetUniformLocation(name, "part");
-        gate = glGetUniformLocation(name, "gate");
-        extra = glGetUniformLocation(name, "extra");
-        return ready = tone >= 0 && part >= 0;
+        unsigned i = 0;
+        for (const char *uniform : {"map", "origin", "scroll", "bounds", "pitch", "tone", "part", "gate", "extra"})
+            at[i++] = glGetUniformLocation(name, uniform);
+        return at[Tone] >= 0 && at[Part] >= 0;
+    }
+    // A new program holds zeros, like sent.
+    void Use(const Values &values) {
+        glUseProgram(name);
+        for (unsigned i = 0; i < Uniforms; ++i) {
+            if (at[i] < 0 || !memcmp(sent.of[i], values.of[i], sizeof(sent.of[i])))
+                continue;
+            memcpy(sent.of[i], values.of[i], sizeof(sent.of[i]));
+            if (i == Pitch)
+                glUniform1fv(at[i], 1, sent.of[i]);
+            else if (i == Scroll || i == Bounds)
+                glUniform2fv(at[i], 1, sent.of[i]);
+            else
+                glUniform4fv(at[i], 1, sent.of[i]);
+        }
     }
 };
 } // namespace belle::layers

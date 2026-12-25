@@ -904,7 +904,8 @@ struct Mixer {
     GPU &gpu;
     Trail trail;
     Captures captures;
-    layers::Program programs[layers::Kinds][2]; // the second one knows windows, mosaic and extended palettes
+    // The second one knows windows, mosaic and extended palettes.
+    layers::Program programs[layers::Kinds][2][layers::Groups];
     // Engine B often receives the same map every VBlank. Compare only
     // dirty rows against the last uploaded image, including remaps.
     u32 mirror[32768];
@@ -918,8 +919,9 @@ struct Mixer {
     bool Init() {
         for (unsigned i = 0; i < layers::Kinds; ++i)
             for (unsigned full = 0; full < 2; ++full)
-                if (!programs[i][full].Init(i, full))
-                    return false;
+                for (unsigned group = 0; group < (i == layers::Objects ? layers::Groups : 1u); ++group)
+                    if (!programs[i][full][group].Init(i, full))
+                        return false;
         if (!side[0].Init(0) || !side[1].Init(1))
             return false;
         hardwareObj = batch.Init();
@@ -1051,6 +1053,21 @@ struct Mixer {
         const unsigned tint = q.brightness >> 14, level = std::min(16, int(q.brightness & 31));
         const unsigned mode = q.blend >> 6 & 3, firsts = q.blend & 63, seconds = q.blend >> 8 & 63;
         const float eva = q.eva / 16.f, evb = q.evb / 16.f, evy = q.evy / 16.f;
+        // Programs of the rarer groups are built when they are first needed.
+        layers::Values values;
+        unsigned chosenKind = 0;
+        bool chosenFull = false;
+        auto use = [&](unsigned group) {
+            auto &program = programs[chosenKind][chosenFull][group];
+            if (!program.name && !program.Init(chosenKind, chosenFull))
+                return;
+            program.Use(values);
+        };
+        auto select = [&](unsigned kind, bool full) {
+            chosenKind = kind;
+            chosenFull = full;
+            values.Set(layers::Pitch, 1.f / s.height);
+        };
         auto clear = [&](u32 color, bool second) {
             const float r = (color & 63) / 255.f, g = (color >> 8 & 63) / 255.f, b = (color >> 16 & 63) / 255.f;
             // The first batch of a frame clears everything, as the others follow.
@@ -1059,10 +1076,10 @@ struct Mixer {
                 glClear(GL_COLOR_BUFFER_BIT);
                 return;
             }
-            const auto &flat = programs[layers::Flat][0];
-            glUseProgram(flat.name);
-            glUniform4f(flat.tone, 0, 1, second, 0);
-            glUniform4f(flat.part, 1, 0, 0, 0);
+            select(layers::Flat, false);
+            values.Set(layers::Tone, 0, 1, second);
+            values.Set(layers::Part, 1);
+            use(layers::Plain);
             glEnable(GL_BLEND);
             glBlendColor(r, g, b, 0);
             glBlendFuncSeparate(GL_CONSTANT_COLOR, GL_ZERO, GL_ONE, GL_ZERO);
@@ -1118,22 +1135,24 @@ struct Mixer {
         enum { No, Yes, Mixed } below = (seconds & 32) ? Yes : No;
         enum Blend { None, Constant, Pixel };
         const float gain = mode == 2 || mode == 3 ? 1 - evy : 1, offset = mode == 2 ? 63 * evy / 255 : 0;
-        const layers::Program *p = nullptr;
-        auto quad = [&] { now->Draw(); };
+        auto quad = [&](unsigned group = layers::Plain) {
+            use(group);
+            now->Draw();
+        };
         // Blends the current layer with what is below it, where that is a
         // second target. The other pixels are replaced.
         auto paint = [&](Blend blend, bool second, bool bright, float priority) {
             const float g = bright ? gain : 1, o = bright ? offset : 0;
             if (blend == None || below == No) {
-                glUniform4f(p->tone, g, o, second, priority);
-                glUniform4f(p->part, 1, 0, 0, 0);
+                values.Set(layers::Tone, g, o, second, priority);
+                values.Set(layers::Part, 1, 0, 0, 0);
                 quad();
                 return;
             }
             const bool pixel = blend == Pixel;
             auto weighted = [&](float alpha) {
-                glUniform4f(p->tone, pixel ? 1 : eva, 0, alpha, priority);
-                glUniform4f(p->part, pixel ? 0 : 1, pixel, pixel, 0);
+                values.Set(layers::Tone, pixel ? 1 : eva, 0, alpha, priority);
+                values.Set(layers::Part, pixel ? 0 : 1, pixel, pixel, 0);
             };
             glEnable(GL_BLEND);
             glBlendColor(0, 0, 0, evb);
@@ -1148,22 +1167,16 @@ struct Mixer {
                 weighted(0);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
                 glBlendFunc(GL_ZERO, GL_DST_ALPHA);
-                quad();
+                quad(layers::Rest);
                 glBlendFunc(GL_ONE, rest);
-                quad();
+                quad(layers::Sum);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                 glBlendFuncSeparate(GL_ONE_MINUS_DST_ALPHA, GL_ONE, GL_ONE, GL_ZERO);
-                glUniform4f(p->tone, pixel ? g : 1 - eva, pixel ? o : 0, second, priority);
-                glUniform4f(p->part, 1, pixel ? -1 : 0, 0, 0);
-                quad();
+                values.Set(layers::Tone, pixel ? g : 1 - eva, pixel ? o : 0, second, priority);
+                values.Set(layers::Part, 1, pixel ? -1 : 0, 0, 0);
+                quad(layers::Rest);
             }
             glDisable(GL_BLEND);
-        };
-        auto select = [&](unsigned kind, bool full) {
-            p = &programs[kind][full];
-            glUseProgram(p->name);
-            if (p->pitch >= 0)
-                glUniform1f(p->pitch, 1.f / s.height);
         };
         // Windows switch layers and effects per pixel.
         auto draw = [&](unsigned layer, Blend blend, bool full, float slot, float mx, float my, float priority = 0) {
@@ -1171,12 +1184,12 @@ struct Mixer {
             const bool effect = chosen && (mode == 1 ? blend != Pixel : mode != 0);
             const Blend with = blend == Pixel ? Pixel : effect && mode == 1 ? Constant : None;
             if (full)
-                glUniform4f(p->extra, slot, mx, my, 0);
+                values.Set(layers::Extra, slot, mx, my, 0);
             for (int on = 1; on >= 0; --on) {
                 if (!on && !(window && effect))
                     break;
                 if (full)
-                    glUniform4f(p->gate, window ? layer : 0, window && effect ? on : -1, q.cutout, layer == 1 ? q.offset3D : 0);
+                    values.Set(layers::Gate, window ? layer : 0, window && effect ? on : -1, q.cutout, layer == 1 ? q.offset3D : 0);
                 paint(on ? with : blend == Pixel ? Pixel : None, second, on && effect && mode != 1, priority);
             }
             if (below != Mixed && second != (below == Yes))
@@ -1189,7 +1202,7 @@ struct Mixer {
             glBindTexture(GL_TEXTURE_2D, captures.textures[bank]);
             glActiveTexture(GL_TEXTURE0);
             select(layers::Scene, window);
-            glUniform4f(p->map, 1, 0, 0, 0);
+            values.Set(layers::Map, 1, 0, 0, 0);
         };
 
         const bool bright = (mode == 2 || mode == 3) && (firsts & 32);
@@ -1206,10 +1219,10 @@ struct Mixer {
         if (bright && window) {
             // The backdrop itself has no window bit. Test the effect bit.
             select(layers::Flat, true);
-            glUniform4f(p->extra, -1, 1, 1, 0);
-            glUniform4f(p->gate, 32, -1, q.cutout, 0);
-            glUniform4f(p->part, 1, 0, 0, 0);
-            glUniform4f(p->tone, 1, offset, 0, 0);
+            values.Set(layers::Extra, -1, 1, 1, 0);
+            values.Set(layers::Gate, 32, -1, q.cutout, 0);
+            values.Set(layers::Part, 1, 0, 0, 0);
+            values.Set(layers::Tone, 1, offset, 0, 0);
             glEnable(GL_BLEND);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
             glBlendColor(0, 0, 0, gain);
@@ -1230,7 +1243,7 @@ struct Mixer {
                     glBindTexture(GL_TEXTURE_2D, raster::Texture());
                     glActiveTexture(GL_TEXTURE0);
                     select(layers::Scene, full);
-                    glUniform4f(p->map, raster::Encoding(), 0, 0, 0);
+                    values.Set(layers::Map, raster::Encoding(), 0, 0, 0);
                     draw(1, Pixel, full, -1, 1, 1);
                     continue;
                 }
@@ -1252,17 +1265,17 @@ struct Mixer {
                     if (wide && !plain) {
                         static constexpr int widths[] = {128, 256, 512, 512}, heights[] = {128, 256, 256, 512};
                         const bool direct = cnt & 4;
-                        glUniform4f(p->map, 0, (cnt & 0x1f00) >> 3, cnt >> 13 & 1, 1 + direct);
-                        glUniform2f(p->bounds, widths[size], heights[size]);
+                        values.Set(layers::Map, 0, (cnt & 0x1f00) >> 3, cnt >> 13 & 1, 1 + direct);
+                        values.Set(layers::Bounds, widths[size], heights[size]);
                     } else {
-                        glUniform4f(p->map, tiles, map, cnt >> 13 & 1, (plain ? 32 : 16) >> size);
-                        glUniform2f(p->bounds, 128 << size, 128 << size);
+                        values.Set(layers::Map, tiles, map, cnt >> 13 & 1, (plain ? 32 : 16) >> size);
+                        values.Set(layers::Bounds, 128 << size, 128 << size);
                     }
-                    glUniform4f(p->origin, m.ox * k, m.oy * k, m.a * k, m.c * k);
-                    glUniform2f(p->scroll, m.b * k, m.d * k);
+                    values.Set(layers::Origin, m.ox * k, m.oy * k, m.a * k, m.c * k);
+                    values.Set(layers::Scroll, m.b * k, m.d * k);
                 } else {
-                    glUniform4f(p->map, tiles, map, size & 1 ? 4 : 0, size & 2 ? (size & 1 ? 8 : 4) : 0);
-                    glUniform2f(p->scroll, q.x[i] & 511, q.y[i] & 511);
+                    values.Set(layers::Map, tiles, map, size & 1 ? 4 : 0, size & 2 ? (size & 1 ? 8 : 4) : 0);
+                    values.Set(layers::Scroll, q.x[i] & 511, q.y[i] & 511);
                 }
                 draw(1 << i, None, full, colors ? 16 + 16 * slot : -1, mosaic ? 1 + (q.mosaicSize & 15) : 1,
                      mosaic ? 1 + (q.mosaicSize >> 4) : 1);
@@ -1287,7 +1300,7 @@ struct Mixer {
                 now->Bind();
                 const bool full = window || (q.disp & 0x80000000);
                 select(layers::Objects, full);
-                glUniform4f(p->map, kind, 0, eva, evb);
+                values.Set(layers::Map, kind, 0, eva, evb);
                 draw(16, kind ? Pixel : None, full, -1, 1, 1, priority);
                 now = &shape;
                 now->Bind();
@@ -1295,8 +1308,8 @@ struct Mixer {
         }
         if ((tint == 1 || tint == 2) && level) {
             select(layers::Flat, false);
-            glUniform4f(p->part, 1, 0, 0, 0);
-            glUniform4f(p->tone, 1, tint == 1 ? 63 * level / 16.f / 255 : 0, 0, 0);
+            values.Set(layers::Part, 1, 0, 0, 0);
+            values.Set(layers::Tone, 1, tint == 1 ? 63 * level / 16.f / 255 : 0, 0, 0);
             glEnable(GL_BLEND);
             glBlendColor(0, 0, 0, 1 - level / 16.f);
             glBlendFunc(GL_ONE, GL_CONSTANT_ALPHA);
@@ -1964,37 +1977,34 @@ void MeasureObjects() {
         times[bitmap] = profile::Clock() - t;
     }
     guard::Log("GL us: 8 passes with 25 objects %u, as bitmaps %u, error %x", times[0], times[1], glGetError());
-    // What it costs to keep a part of a picture. The other target in between
-    // ends each pass.
-    GLuint other[2];
-    glGenTextures(1, &other[0]);
-    glGenFramebuffers(1, &other[1]);
-    InitTexture(other[0], 256, 192);
-    gpu_stats::Bind(other[1]);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, other[0], 0);
-    u32 clears[3];
-    for (unsigned kind = 0; kind < 3; ++kind) {
-        const unsigned parts = kind == 2 ? 12 : 1;
-        glFinish();
-        const u32 t = profile::Clock();
-        for (int i = 0; i < 8; ++i) {
-            gpu_stats::Bind(fbo);
-            if (kind)
-                glEnable(GL_SCISSOR_TEST);
-            for (unsigned k = 0; k < parts; ++k) {
-                glScissor(8 * k, 16 * k, 128, 16);
-                glClear(GL_COLOR_BUFFER_BIT);
+    // The driver compiles a program for each blend state. 24 small draws that
+    // go through 1 to 8 states show how many results it keeps.
+    char text[100]{};
+    int length = 0;
+    layers::Program program;
+    if (program.Init(layers::Flat, false)) {
+        static constexpr GLenum sources[] = {GL_ONE, GL_ZERO, GL_SRC_ALPHA, GL_DST_ALPHA};
+        static constexpr float corner[] = {-1, -1, -.9f, -1, -1, -.9f};
+        gpu_stats::Bind(fbo);
+        program.Use({});
+        glEnable(GL_BLEND);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, corner);
+        for (unsigned states = 1; states <= 8; ++states) {
+            u32 t = 0;
+            for (unsigned i = 0; i < 24 + states; ++i) {
+                if (i == states) {
+                    glFinish();
+                    t = profile::Clock();
+                }
+                glBlendFunc(sources[i % states % 4], i % states < 4 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
             }
-            glDisable(GL_SCISSOR_TEST);
-            gpu_stats::Bind(other[1]);
-            glClear(GL_COLOR_BUFFER_BIT);
+            glFinish();
+            length += snprintf(text + length, sizeof(text) - length, " %u", unsigned(profile::Clock() - t));
         }
-        glFinish();
-        clears[kind] = profile::Clock() - t;
+        glDisable(GL_BLEND);
     }
-    guard::Log("GL us: 8 clears %u, of a part %u, of 12 parts %u", clears[0], clears[1], clears[2]);
-    glDeleteFramebuffers(1, &other[1]);
-    glDeleteTextures(1, &other[0]);
+    guard::Log("GL us: 24 draws with 1 to 8 blend states%s", text);
     gpu_stats::Bind(0);
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &image);

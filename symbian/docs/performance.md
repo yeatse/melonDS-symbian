@@ -42,7 +42,7 @@ about 1.3 ms, an upload 2 ms and `glReadPixels` 4.4 ms. A draw costs the CPU
 10 µs, or up to 150 µs with changes of state, and the GPU 0.15 to 0.3 ms.
 Setting 90 `vec4` uniforms takes 60 to 100 µs. Adding a few KB to a buffer that
 the GPU is reading takes less than 0.25 ms. `glGetError` waits for
-the GPU, about 0.125 ms.
+the GPU, 0.1 ms if it has nothing to do and 30 ms in a game.
 
 One sprite shader hung the GPU without an error although it was within these
 limits. The cause is unknown; without fetches inside branches it works.
@@ -67,6 +67,7 @@ waits for the next refresh of the display, so the rate falls to 30 at once.
 | Mario Kart DS, choice of driver and kart (GPU) | 29–40 |
 | Spirit Tracks, opening (CPU) | 42–45 |
 | Phantom Hourglass, opening | 50–55 |
+| Mario Kart DS, demo of the title | 44–58 |
 
 ### Estimates for the current version
 
@@ -101,5 +102,6 @@ one 64 KB. Layout alone moves them by a few percent between builds.
 - A scene whose memory and picture never change is frozen, not cheap.
 - Never change a texture or buffer that the GPU still reads. A few small textures
   added to a page in use stopped a menu for half a second.
+- A shader must not meet more than four blend states or color masks in a frame.
 - Vertices in GL buffers instead of plain memory took the first town from 180 ms
   of drawing per frame to about 3.

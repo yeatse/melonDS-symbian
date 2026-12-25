@@ -226,8 +226,7 @@ void EnsurePixels() {
 static void FinishRaster(Raster &r) {
     r.pixels = r.software;
     r.current = false;
-    // guard::Frame and the stage trials look for errors. Asking here would
-    // wait for the GPU in every frame.
+    // No glGetError here: it waits for the GPU. Only the stage trials ask.
     ++profile::sample.glFrames;
 }
 bool Render(u32 *dst, unsigned stride) {

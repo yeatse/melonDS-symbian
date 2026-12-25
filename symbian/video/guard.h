@@ -58,10 +58,9 @@ inline void Begin(Stage) {}
 inline void End(Stage) {}
 template <class... T> void Log(const char *, const T &...) {}
 #endif
-// Any GL error since startup. Nothing may be submitted once this is set.
+// A trial of a stage ended with a GL error. Nothing may be submitted once this
+// is set. Nothing asks for errors later, as that waits for the GPU.
 bool Lost();
-// Cheap periodic check, called once per presented frame.
-void Frame();
 
 struct Use {
     Stage stage;

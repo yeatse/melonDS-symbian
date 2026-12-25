@@ -17,9 +17,7 @@
 namespace belle::guard {
 using namespace melonDS;
 namespace {
-constexpr unsigned Interval = 64;
 bool lost;
-unsigned frames;
 #ifdef MELONDS_DIAGNOSTICS
 // Bump when a stage changes enough to deserve another trial on the phone.
 constexpr char Header[] = "melonds-gpu 2\n";
@@ -216,15 +214,6 @@ void End(Stage stage) {
 #endif
 
 bool Lost() { return lost; }
-void Frame() {
-    // Asking for the error waits for the queued work, so do it rarely.
-    if (++frames % Interval)
-        return;
-    if (const auto error = glGetError()) {
-        lost = true;
-        Log("GL error %x, f=%u", error, unsigned(profile::frame));
-    }
-}
 
 namespace {
 #ifdef MELONDS_COARSE_DIVISION

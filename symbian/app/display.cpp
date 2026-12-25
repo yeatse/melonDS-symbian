@@ -384,7 +384,6 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
     if (guard::Lost())
         return true;
     stale = false;
-    guard::Frame();
     guard::Use use(guard::Present);
     Prepare();
     for (int i = 0; i < 2; i++) {
