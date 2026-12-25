@@ -97,8 +97,7 @@ void main(){
 
 // A part of the screen: for each eight lines a bit for eight pixels, the left
 // ones first. A full-screen pass costs the GPU of the phone about a millisecond.
-// It limits the objects that are drawn, but a picture is always composed whole:
-// the GPU takes 80 ms for a frame that keeps a part of the last one.
+// It limits the objects that are drawn. A picture is always composed whole.
 struct Area {
     static constexpr int Rows = 24;
     u32 rows[Rows]{};

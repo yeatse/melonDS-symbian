@@ -124,8 +124,7 @@ front. The alpha of the target tells whether a pixel is a second target for
 blending, so blending and brightness run in hardware. Layers under an opaque
 one are left out, and an unchanged screen is reused. An `Area`
 (one bit per tile) limits object passes to what the objects cover. A picture is
-always composed whole: keeping a part of the old one, with scissored clears,
-seems to cost the phone 80 ms.
+always composed whole.
 
 Objects are decoded once into pictures of palette indices (`objects.h`), which
 stay until their tiles change. The CPU cuts rotated objects to their outline, so
