@@ -59,9 +59,6 @@ On the Nokia 808, in frames per second:
 | Phantom Hourglass: opening | 50–55 |
 | Spirit Tracks: opening | 42–45 |
 
-The scenes below 60 are limited by the CPU. A 680 MHz phone does not reach full
-speed in most games.
-
 ## Lessons
 
 - **Frames per second on a desktop predict nothing**, and neither do instruction
