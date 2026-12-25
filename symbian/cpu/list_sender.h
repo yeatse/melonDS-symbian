@@ -49,7 +49,9 @@ struct ListSender {
             fast = false;
             return fetch(pool, busy) && fetch(pool + 4, status) && status == 0x04000600;
         case 0x041ef7cc: // Mario Kart DS, New Super Mario Bros.
-        case 0x9ab8e9d3: // Pokemon Platinum
+        case 0x9ab8e9d3: // Pokemon Platinum, Phantom Hourglass
+        case 0xe73a43f7: // Spirit Tracks
+        case 0x6399e3bf: // Pokemon Black
             fast = true;
             return fetch(pool, busy) && fetch(pool + 8, status) && status == 0x04000400;
         }

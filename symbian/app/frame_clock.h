@@ -26,7 +26,7 @@ public:
 
 // Deadlines follow the emulated LCD (355 dots, six bus clocks each).
 // Preserve sub-microsecond fractions and absorb short scheduling delays
-// without dropping frames. A long suspension must not create a backlog.
+// without dropping frames. A long suspension must not create a larger backlog.
 class FrameClock {
     static constexpr std::uint32_t Hz = 33513982;
     static constexpr std::uint64_t Line = 355ULL * 6 * 1000000;
@@ -51,10 +51,13 @@ public:
             fraction -= Hz;
         }
         const auto remaining = next - now;
-        if (remaining < -3 * Period || remaining > duration + 1) {
+        if (remaining > duration + 1) {
             Reset(now);
             return 0;
         }
+        // What was lost in a long pause is caught up only in part.
+        if (remaining < -3 * Period)
+            next = now - 3 * Period;
         return remaining > 0 ? std::uint32_t(remaining) : 0;
     }
 

@@ -337,8 +337,8 @@ TInt run(RFs &fs, Display &display, const TDesC &path, bool &again) {
                            ds->NumFrames, fps, reader->misses, ds->ARM9.R[15], ds->ARM7.R[15]);
             if (report.Brief(frame, fps, reader->misses)) {
                 const auto delay = audio.Measure();
-                guard::Log("sound buffer=%u waiting=%u ms given=%u played=%u dry=%u", delay.request,
-                           delay.waiting, delay.given, delay.played, delay.dry);
+                guard::Note("sound buffer=%u waiting=%u ms given=%u played=%u dry=%u", delay.request,
+                            delay.waiting, delay.given, delay.played, delay.dry);
             }
             if (const auto state = mic::Status(); state.live != microphone || state.wanted != wanted || (state.error && frame % 1200 < 120)) {
                 microphone = state.live;

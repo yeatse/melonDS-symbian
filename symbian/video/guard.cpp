@@ -50,6 +50,65 @@ void Append(RFile &file, const char *text) {
         file.Write(TPtrC8(reinterpret_cast<const TUint8 *>(text), TInt(strlen(text)))) == KErrNone)
         file.Flush();
 }
+// Lines from Note: one half is being written while the other one fills.
+struct Notes {
+    char text[2][4096];
+    TInt used = 0;
+    unsigned fill = 0;
+    bool busy = false;
+    TRequestStatus written, flushed;
+    TThreadId owner;
+
+    void Start() {
+        if (!used)
+            return;
+        TInt end = 0;
+        log.Seek(ESeekEnd, end);
+        // The file server takes them one after the other.
+        log.Write(TPtrC8(reinterpret_cast<const TUint8 *>(text[fill]), used), written);
+        log.Flush(flushed);
+        busy = true;
+        used = 0;
+        fill ^= 1;
+    }
+    void Finish() {
+        if (!busy)
+            return;
+        User::WaitForRequest(written);
+        User::WaitForRequest(flushed);
+        busy = false;
+    }
+    void Add(const char *line, TInt length) {
+        if (busy && written != KRequestPending && flushed != KRequestPending)
+            Finish();
+        if (used + length > TInt(sizeof(text[0]))) {
+            Finish();
+            Start();
+        }
+        memcpy(text[fill] + used, line, length);
+        used += length;
+        if (!busy)
+            Start();
+    }
+    // Everything is on the card after this.
+    void Settle() {
+        if (RThread().Id() != owner)
+            return;
+        Finish();
+        Start();
+        Finish();
+    }
+} notes;
+// Returns the length with the line break, 0 if there is nothing to write.
+TInt Format(char (&line)[400], const char *format, va_list args) {
+    if (vsnprintf(line, sizeof(line) - 1, format, args) < 0)
+        return 0;
+    RDebug::Printf("melonDS %s", line);
+    const size_t end = strlen(line);
+    line[end] = '\n';
+    line[end + 1] = 0;
+    return hasLog ? end + 1 : 0;
+}
 State Meaning(const char *what) {
     return !strcmp(what, "begin") ? Started : !strcmp(what, "good") ? Good : !strcmp(what, "left") ? Unknown : Failed;
 }
@@ -116,22 +175,27 @@ void Log(const char *format, ...) {
     char line[400];
     va_list args;
     va_start(args, format);
-    const int n = vsnprintf(line, sizeof(line) - 1, format, args);
+    const TInt length = Format(line, format, args);
     va_end(args);
-    if (n < 0)
+    if (!length)
         return;
-    RDebug::Printf("melonDS %s", line);
-    if (!hasLog)
-        return;
-    const size_t end = strlen(line);
-    line[end] = '\n';
-    line[end + 1] = 0;
+    notes.Settle();
     Append(log, line);
+}
+void Note(const char *format, ...) {
+    char line[400];
+    va_list args;
+    va_start(args, format);
+    const TInt length = Format(line, format, args);
+    va_end(args);
+    if (length)
+        notes.Add(line, length);
 }
 
 void Open() {
     if (fs.Connect() != KErrNone)
         return;
+    notes.owner = RThread().Id();
     const TFileName logName(paths::Data(_L("log.txt")));
     const TUint mode = EFileWrite | EFileShareAny;
     auto open = [&](RFile &file, const TDesC &name) {

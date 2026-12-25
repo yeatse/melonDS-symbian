@@ -49,6 +49,9 @@ void End(Stage stage);
 // The stage at work, for reports of a crash
 const char *Place();
 void Log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// For the main thread while a game runs: the line is written without waiting for
+// the card. Lines from Log still come behind these.
+void Note(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // Identify the driver and measure the basic costs which an emulator hides.
 void Describe();
 #else
@@ -57,6 +60,7 @@ inline void Close() {}
 inline void Begin(Stage) {}
 inline void End(Stage) {}
 template <class... T> void Log(const char *, const T &...) {}
+template <class... T> void Note(const char *, const T &...) {}
 #endif
 // A trial of a stage ended with a GL error. Nothing may be submitted once this
 // is set. Nothing asks for errors later, as that waits for the GPU.

@@ -138,9 +138,12 @@ void Memory(bool always) {
     TInt spare = 0, largest = 0;
     HAL::Get(HAL::EMemoryRAMFree, spare);
     User::Heap().Available(largest);
-    guard::Log("memory: %u KB in %u chunks of %u KB, native heap %d KB, free in the phone %d KB",
-               used, SymbianRuntimeMimallocChunkCount(),
-               SymbianRuntimeMimallocReservedBytes() >> 10, User::Heap().Size() >> 10, spare >> 10);
+    char line[160];
+    snprintf(line, sizeof(line), "memory: %u KB in %u chunks of %u KB, native heap %d KB, free in the phone %d KB",
+             used, SymbianRuntimeMimallocChunkCount(),
+             SymbianRuntimeMimallocReservedBytes() >> 10, User::Heap().Size() >> 10, spare >> 10);
+    // After a failed allocation this can be any thread, and the last line.
+    (always ? guard::Log : guard::Note)("%s", line);
 }
 } // namespace belle::watch
 #endif
