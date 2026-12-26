@@ -625,7 +625,7 @@ template <class CPU> struct Slow {
     // Bring the clock to the instruction that performs the access.
     static void Enter(CPU &cpu, const u32 *desc, Frame *f, u32 cost) {
         Now(cpu) = Target(cpu) - f->cycles + cost;
-        cpu.R[15] = desc[0] + (f->cpsr & 32 ? 4 : 8);
+        cpu.R[15] = desc[0] & 1 ? desc[0] + 3 : desc[0] + 8;
     }
     static void Leave(CPU &cpu, Frame *f, u32 cost) {
         Core &core = cores[index];
@@ -647,6 +647,30 @@ template <class CPU> struct Slow {
                 Forget(core); // the blocks go when the slice ends
         }
         f->cycles = s32(Target(cpu) - Now(cpu)) + cost;
+    }
+    // A DMA transfer halts the CPU at the store that starts it. The block may go
+    // on behind branches that are not taken, and some games stop the channel
+    // there as soon as the transfer is over. "regs" are those of a multiple
+    // transfer, which has not changed its base yet.
+    static void Suspend(CPU &cpu, const u32 *desc, Frame *f, u32 regs = 0) {
+        if constexpr (index == 0) {
+            if (__builtin_expect(!(cpu.NDS.CPUStop & CPUStop_DMA9), 1))
+                return;
+            const bool thumb = desc[0] & 1;
+            const u32 pc = desc[0] & ~1u, page = pc >> 12;
+            const u8 *code = CodeBacking(cpu, page);
+            if (!code)
+                return;
+            code += pc & 4095;
+            u32 op = thumb ? *reinterpret_cast<const u16 *>(code) : *reinterpret_cast<const u32 *>(code);
+            if (thumb)
+                op = FromThumb(op);
+            if (regs && (op & (1 << 21)))
+                f->r[op >> 16 & 15] += (op & (1 << 23) ? 4 : -4) * __builtin_popcount(regs);
+            f->r[15] = thumb ? (pc + 2) | 1 : pc + 4;
+            f->cycles = s32(Target(cpu) - Now(cpu));
+            f->link = u32(arena + stubs.suspend) - 8;
+        }
     }
     // Returns true when the access faults. The exception is entered here.
     static bool Fault(CPU &cpu, u32 addr, bool load, Frame *f) {
@@ -965,6 +989,8 @@ template <class CPU> struct Slow {
         if (!io)
             Fill(cpu, addr);
         Leave(cpu, f, cost);
+        if (io)
+            Suspend(cpu, desc, f);
         return 0;
     }
     // Calculate the result at an offset from the first register of the math unit.
@@ -1030,6 +1056,8 @@ template <class CPU> struct Slow {
                 Fill(cpu, at - 4);
         }
         Leave(cpu, f, cost);
+        if (!load && addr >> 24 == 4)
+            Suspend(cpu, desc, f, regs);
         return pc;
     }
 
@@ -1690,18 +1718,55 @@ struct HandlerMemory {
 };
 } // namespace
 
-u32 Unmoved(ARMv5 &cpu, u32 irq) {
-    HandlerMemory memory{cpu};
-    // The BIOS calls the handler that the last words of the DTCM tell.
+// The BIOS calls the handler that the last words of the DTCM tell.
+static bool Handler(ARMv5 &cpu, HandlerMemory &memory, u32 &pc, u32 &sp) {
     const u8 *dtcm = memory.Page(cpu.DTCMBase + 0x3ffc);
     if (!dtcm || jit::generation[0] != cores[0].generation)
+        return false;
+    pc = *reinterpret_cast<const u32 *>(dtcm + 0xffc);
+    sp = ((cpu.CPSR & 31) == 18 ? cpu.R[13] : cpu.R_IRQ[0]) - 24;
+    return true;
+}
+
+u32 Unmoved(ARMv5 &cpu, u32 irq) {
+    HandlerMemory memory{cpu};
+    u32 pc, sp;
+    if (!Handler(cpu, memory, pc, sp))
         return 0;
-    const u32 pc = *reinterpret_cast<const u32 *>(dtcm + 0xffc);
-    const u32 sp = ((cpu.CPSR & 31) == 18 ? cpu.R[13] : cpu.R_IRQ[0]) - 24;
     const u32 count = Quiet<HandlerMemory>(memory).Run(pc, sp, 1u << irq);
     // The entry, the slow ROM of the BIOS and the devices cost extra. With this
     // the opening movie of Pokemon Black keeps its pace for thousands of frames.
     return count ? count * 2 + 40 : 0;
+}
+
+u32 *Counting(ARMv5 &cpu, u32 irq, u32 &step) {
+    // IntrWait of the FreeBIOS: mcr p15,0,r0,c7,c0,4; bl check; beq. From the
+    // second round on the registers stay the same until one of the flags in r1
+    // appears at the end of the DTCM.
+    constexpr u32 Wait = 0xffff0230;
+    static constexpr u32 code[] = {0xee070f90, 0xebffffec, 0x0afffffb};
+    auto &nds = cpu.NDS;
+    if (cpu.Halted != 1 || Address(cpu) != Wait + 4 || cpu.R[0] || cpu.R[12] != 1 || cpu.R[14] != Wait + 8 ||
+        (cpu.CPSR & 0x80) || !(nds.IME[0] & 1) || (nds.IE[0] & nds.IF[0]) ||
+        memcmp(nds.GetARM9BIOS().data() + (Wait & 0xfff), code, sizeof(code)))
+        return nullptr;
+    HandlerMemory memory{cpu};
+    u32 pc, sp;
+    if (!Handler(cpu, memory, pc, sp))
+        return nullptr;
+    const u8 *flags = memory.Page(cpu.DTCMBase + 0x3ff8);
+    if (!flags || (*reinterpret_cast<const u32 *>(flags + 0xff8) & cpu.R[1]))
+        return nullptr;
+    Quiet<HandlerMemory> first(memory);
+    if (first.Run(pc, sp, 1u << irq) || !first.Changed())
+        return nullptr;
+    const u32 counter = first.Changed(), bias = cores[0].Write(counter >> 12);
+    Quiet<HandlerMemory> second(memory, counter);
+    // Nothing else may want to know about stores to the page.
+    if (!bias || ((counter ^ (cpu.DTCMBase + 0x3ff8)) & ~3u) == 0 || !second.Run(pc, sp, 1u << irq))
+        return nullptr;
+    step = second.Step();
+    return reinterpret_cast<u32 *>(bias + counter);
 }
 
 // Calls f(core, page) for every place where a CPU sees this page of main RAM.
@@ -1875,6 +1940,7 @@ void Stop() {
 }
 void Run(ARMv5 &cpu) {
     cores[0].cpu = &cpu;
+    cores[0].context.half = &cpu.NDS.GPU.GPU3D.PortHalf;
     cores[0].context.bank[2] = cpu.R_IRQ;
     cores[0].context.bank[3] = cpu.R_SVC;
     cores[0].context.bank[7] = cpu.R_ABT;

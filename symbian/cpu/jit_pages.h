@@ -55,6 +55,9 @@ void Unwatch(unsigned page);
 // Cycles that the ARM9 would spend on this interrupt now without any effect,
 // or 0 if its handler would do something.
 melonDS::u32 Unmoved(melonDS::ARMv5 &cpu, melonDS::u32 irq);
+// Whether the ARM9 sleeps in the BIOS and would go on sleeping after this
+// interrupt, whose handler only adds "step" to a word. Returns the word.
+melonDS::u32 *Counting(melonDS::ARMv5 &cpu, melonDS::u32 irq, melonDS::u32 &step);
 }
 namespace belle::jit {
 // Every store of the core to memory that can hold code ends up here.

@@ -400,6 +400,9 @@ public:
         u32 Count;
         struct { s32 Diffuse[3], Vector[3], Specular[3], Recip, Index; } On[4];
         bool Shiny;
+        // The last normal and what came out, for games that repeat it
+        u32 Normal;
+        s32 Color[3];
     } Lights {};
     // Viewport transform. The members are in the order of FinishVertex.
     struct Screen
@@ -424,6 +427,8 @@ public:
     u32 CurCommand = 0;
     u32 ParamCount = 0;
     u32 TotalParams = 0;
+    // The port of VTX_16 has got the first of its two words
+    u32 PortHalf = 0;
 
     bool GeometryEnabled = false;
     bool RenderingEnabled = false;

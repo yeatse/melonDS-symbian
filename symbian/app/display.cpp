@@ -10,6 +10,7 @@
 #include "../video/gpu_stats.h"
 #include "../video/raster.h"
 #include "../video/guard.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <e32debug.h>
@@ -369,17 +370,17 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
         pad::Build(landscape);
         if (textures[2]) glDeleteTextures(2, &textures[2]);
         textures[2] = textures[3] = 0;
-        padChange = {};
+        padChanges.clear();
         built = landscape;
     }
     const auto microphone = mic::Status();
-    const auto patch = pad::Update({input.buttons, settings.rate ? (fps + 5) / 10 : -1,
+    const auto patches = pad::Update({input.buttons, settings.rate ? (fps + 5) / 10 : -1,
                                     microphone.live     ? pad::State::MicOn
                                     : microphone.wanted ? pad::State::MicOff
                                                         : pad::State::NoMic,
                                     volume::Shown()},
-                                   !textures[2], padChange);
-    if (!composed[0] && !composed[1] && !upload[0] && !upload[1] && !patch.data && !stale)
+                                   !textures[2]);
+    if (!composed[0] && !composed[1] && !upload[0] && !upload[1] && patches.empty() && !stale)
         return true;
     if (guard::Lost())
         return true;
@@ -396,19 +397,22 @@ bool Display::Draw(void *top, void *bottom, const Input &input, int fps) {
     Screens(1);
     if (!textures[2])
         for (int i = 2; i < 4; ++i)
-            textures[i] = texture(patch.w, patch.h, patch.data, GL_NEAREST);
+            textures[i] = texture(patches[0].w, patches[0].h, pad::Pixels(patches[0]), GL_NEAREST);
     else {
-        if (patch.data) {
+        if (!patches.empty())
             shownPad ^= 1;
-            padChange = patch;
-        }
         glBindTexture(GL_TEXTURE_2D, textures[shownPad]);
-        if (patch.data)
-            glTexSubImage2D(GL_TEXTURE_2D, 0, patch.x, patch.y, patch.w, patch.h, GL_RGBA,
-                            GL_UNSIGNED_BYTE, patch.data);
+        if (!patches.empty()) {
+            const auto put = [](const pad::Patch &p) {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, p.x, p.y, p.w, p.h, GL_RGBA, GL_UNSIGNED_BYTE, pad::Pixels(p));
+                profile::sample.padBytes += p.w * p.h * 4;
+            };
+            for (const auto &p : patches) put(p);
+            for (const auto &p : padChanges)
+                if (std::find(patches.begin(), patches.end(), p) == patches.end()) put(p);
+            padChanges = patches;
+        }
     }
-    if (patch.data)
-        profile::sample.padBytes += patch.w * patch.h * 4;
     glUseProgram(plain);
     glUniform1f(plainGain, 1);
     const auto size = layout::PadSize(landscape);

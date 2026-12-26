@@ -342,10 +342,20 @@ std::string CoarseShader(const char *text) {
     body.replace(main, 10, "void main_(");
     return out + body + "\nvoid main(){main_();gl_FragColor=floor(clamp(gl_FragColor,0.,1.)*255.)/255.;}\n";
 }
+// VideoCore keeps vertices in 1/16 of a pixel and cuts off the rest towards
+// the middle of the screen, so the left and upper half move to the other side.
+// Its interpolation is not exact either, here by 1/64 of a texel.
+std::string CoarseVertex(const char *text) {
+    std::string body = text;
+    body.replace(body.find("void main("), 10, "void main_(");
+    const char *shift = body.find("vec2 uv;") != std::string::npos ? "uv-=.015625;" : "";
+    return body + "\nvoid main(){main_();" + shift + "if(gl_Position.w>0.){vec2 g=vec2(2048.,1536.),"
+                  "q=gl_Position.xy/gl_Position.w*g;gl_Position.xy=sign(q)*floor(abs(q))/g*gl_Position.w;}}\n";
+}
 #endif
 GLuint Compile(const char *title, GLenum type, const char *source) {
 #ifdef MELONDS_COARSE_DIVISION
-    const std::string coarse = type == GL_FRAGMENT_SHADER ? CoarseShader(source) : source;
+    const std::string coarse = type == GL_FRAGMENT_SHADER ? CoarseShader(source) : CoarseVertex(source);
     source = coarse.c_str();
 #endif
     const GLuint shader = glCreateShader(type);

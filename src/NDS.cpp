@@ -1088,9 +1088,11 @@ void NDS::RunSlices()
         {
             ARM9Timestamp = ARM9Target;
             GPU.MutedCycles = 0;
+            GPU.Rest();
         }
         else
         {
+            GPU.Wake();
             if (GPU.MutedCycles)
             {
                 ARM9Timestamp += GPU.MutedCycles;

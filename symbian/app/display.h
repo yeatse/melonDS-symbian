@@ -72,7 +72,7 @@ class Display {
     unsigned textures[4]{}, shownPad = 2, screens[2]{}, game = 0, plain = 0;
     int width = 0, height = 0, scale = -1, gameGain = -1, plainGain = -1;
     const void *previous[2]{};
-    pad::Patch padChange; // what the hidden pad lacks
+    std::vector<pad::Patch> padChanges; // what the hidden pad lacks
     bool stale = true, landscape = false;
     int built = -1; // orientation of the pad texture
     bool Resize();

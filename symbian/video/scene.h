@@ -26,7 +26,10 @@ using namespace melonDS;
 // GL's bottom row corresponds to line zero of the DS. One vertex shader for
 // all programs, so that a second pass hits the same depth. The DS samples at
 // the corner of a pixel and GL in the middle, so shift by almost a half. The
-// remainder keeps samples off the exact borders of texels.
+// remainder keeps samples off the exact borders of texels. The GPU cuts vertices
+// off to 1/16 of a pixel towards the middle of the screen, which makes .4 to
+// .4375 on the left and .375 on the right. From .4375 on it would be one half
+// on the left, and tiles show seams there.
 constexpr char sceneVS[] = R"(
 attribute vec4 spot, color, place, info;
 attribute vec2 depth, wrap;
@@ -34,7 +37,7 @@ varying highp vec2 uv;
 varying mediump vec4 v, kind;
 varying highp vec4 tile, period;
 void main(){
-    gl_Position=vec4((spot.xy+.47)*vec2(1./128.,1./96.)-1.,depth.x*2.-1.,1.)*depth.y;
+    gl_Position=vec4((spot.xy+.4)*vec2(1./128.,1./96.)-1.,depth.x*2.-1.,1.)*depth.y;
     uv=spot.zw*.0625;
     v=color;
     kind=info;
@@ -213,6 +216,9 @@ struct Scene {
     std::unique_ptr<u16[]> loose, indices;
     Batch batches[MaxPolygons], runs[MaxPolygons];
     Tile tiles[256]{};
+    // By the place in the order: a translucent polygon that must not cover the
+    // others of its group twice, counted from one
+    u8 once[MaxPolygons]{};
     u32 pointCount = 0, looseCount = 0, indexCount = 0, stamp = 0;
     float near = 0; // for the W buffer, else zero
 
@@ -340,7 +346,101 @@ struct Scene {
         for (u32 i : {0, 1, 2, 0, 2, 3})
             loose[looseCount++] = at + i;
     }
-    void Emit(const GeoVertex *vertices, const GeoPolygon &p, const Tile &tile, u32 ref) {
+    struct Box {
+        int left, right, top, bottom;
+        s32 nearest, farthest;
+        bool Meets(const Box &b) const {
+            return left < b.right && b.left < right && top < b.bottom && b.top < bottom;
+        }
+        void Add(const Box &b) {
+            left = std::min(left, b.left), right = std::max(right, b.right);
+            top = std::min(top, b.top), bottom = std::max(bottom, b.bottom);
+            nearest = std::min(nearest, b.nearest), farthest = std::max(farthest, b.farthest);
+        }
+    };
+    Box Bounds(const GeoVertex *vertices, const GeoPolygon &p) const {
+        Box b{32767, -32768, 32767, -32768, 0x7fffffff, 0};
+        for (u32 i = 0; i < p.NumVertices; ++i) {
+            const GeoVertex &v = vertices[p.Base + p.Offset[i]];
+            const s32 z = near > 0 ? v.W : v.Z;
+            b.Add({v.X, v.X, v.Y, v.Y, z, z});
+        }
+        return b;
+    }
+    // Whether an edge of p has all of q on its other side
+    static bool Apart(const GeoVertex *vertices, const GeoPolygon &p, const GeoPolygon &q) {
+        const auto at = [&](const GeoPolygon &of, u32 i) -> const GeoVertex & { return vertices[of.Base + of.Offset[i]]; };
+        for (u32 i = 0; i < p.NumVertices; ++i) {
+            const GeoVertex &a = at(p, i), &b = at(p, i + 1 < p.NumVertices ? i + 1 : 0);
+            const int dx = b.X - a.X, dy = b.Y - a.Y;
+            if (!dx && !dy)
+                continue;
+            const auto range = [&](const GeoPolygon &of, int &low, int &high) {
+                low = 0x7fffffff, high = -low;
+                for (u32 k = 0; k < of.NumVertices; ++k) {
+                    const GeoVertex &v = at(of, k);
+                    const int side = dx * (v.Y - a.Y) - dy * (v.X - a.X);
+                    low = std::min(low, side), high = std::max(high, side);
+                }
+            };
+            int low, high, from, to;
+            range(p, low, high);
+            range(q, from, to);
+            if (high <= from || to <= low)
+                return true;
+        }
+        return false;
+    }
+    // The DS does not blend a translucent polygon over another one with the
+    // same ID. Without a stencil buffer the depth has to keep them apart, which
+    // works as long as nothing behind the group follows.
+    void Group(const GPU3D &g, u32 count) {
+        const auto blended = [&](u32 i) -> const GeoPolygon * {
+            const auto &p = g.RenderPolygons[g.RenderOrder[i]];
+            return !(p.Flags & (GeoPolygon::Degenerate | GeoPolygon::Shadow | GeoPolygon::ShadowMask)) &&
+                           (p.Flags & GeoPolygon::Translucent) && (p.Attr & 0x1f0000)
+                       ? &p
+                       : nullptr;
+        };
+        constexpr u32 Neighbors = 4, Groups = 8;
+        memset(once, 0, count);
+        for (u32 i = 0, groups = 0; i < count && groups < Groups;) {
+            const GeoPolygon *first = blended(i);
+            const auto joins = [&](u32 at) {
+                const GeoPolygon *p = at < count ? blended(at) : nullptr;
+                return p && !((p->Attr ^ first->Attr) & 0x3f000000) && !(p->Attr & 0x4800);
+            };
+            if (!first || (first->Attr & 0x4800) || !joins(i + 1)) {
+                ++i;
+                continue;
+            }
+            Box last[Neighbors], all = last[0] = Bounds(g.RenderVertices, *first);
+            bool meet = false;
+            u32 end = i + 1;
+            for (; joins(end); ++end) {
+                const Box b = Bounds(g.RenderVertices, *blended(end));
+                for (u32 k = 1; k <= std::min(Neighbors, end - i) && !meet; ++k)
+                    meet = b.Meets(last[(end - i - k) % Neighbors]) &&
+                           !Apart(g.RenderVertices, *blended(end), *blended(end - k)) &&
+                           !Apart(g.RenderVertices, *blended(end - k), *blended(end));
+                last[(end - i) % Neighbors] = b;
+                all.Add(b);
+            }
+            if (meet) {
+                ++groups;
+                for (u32 k = end; k < count && meet; ++k)
+                    if (const GeoPolygon *p = blended(k)) {
+                        const Box b = Bounds(g.RenderVertices, *p);
+                        meet = !b.Meets(all) || b.farthest < all.nearest;
+                    }
+                if (meet)
+                    for (u32 k = i; k < end; ++k)
+                        once[k] = std::min<u32>(k - i + 1, 255);
+            }
+            i = end;
+        }
+    }
+    void Emit(const GeoVertex *vertices, const GeoPolygon &p, const Tile &tile, u32 ref, float behind = 0) {
         const u32 n = p.NumVertices, alpha = p.Attr >> 16 & 31;
         if (pointCount + n > MaxPoints || looseCount + 3 * n > MaxIndices)
             return;
@@ -355,7 +455,7 @@ struct Scene {
             memcpy(&color, v.Color, 4);
             memcpy(&out->x, &v.X, 4);
             memcpy(&out->s, &v.S, 4);
-            out->z = near > 0 ? Depth(v.W) : v.Z * (1 / 16777215.f);
+            out->z = (near > 0 ? Depth(v.W) : v.Z * (1 / 16777215.f)) + behind;
             out->w = std::max(1, v.W);
             out->color = (color & 0xffffff) | opacity;
             out->place = place;
@@ -509,7 +609,8 @@ struct Scene {
             }
         looseCount = 0;
         const u32 base = indexCount;
-        if (all.Kinds & (GeoPolygon::Translucent | GeoPolygon::Shadow | GeoPolygon::ShadowMask))
+        if (all.Kinds & (GeoPolygon::Translucent | GeoPolygon::Shadow | GeoPolygon::ShadowMask)) {
+            Group(g, count);
             for (u32 i = 0; i < count; ++i) {
                 const auto &p = g.RenderPolygons[g.RenderOrder[i]];
                 if ((p.Flags & GeoPolygon::Degenerate) || !(p.Attr & 0x1f0000) ||
@@ -517,7 +618,8 @@ struct Scene {
                     continue;
                 const u32 kind = p.Flags & GeoPolygon::ShadowMask ? Volume : p.Flags & GeoPolygon::Shadow ? Shadow : Blended;
                 find(p, kind == Blended);
-                const u32 state = kind == Blended ? mode(p) | (p.Attr & 0x800) | kind : (p.Attr & 0x4000) | kind;
+                const u32 state = kind == Blended ? mode(p) | (p.Attr & 0x800) | (once[i] ? 0x800 : 0) | kind
+                                                    : (p.Attr & 0x4000) | kind;
                 Batch *b = total > solids ? &batches[total - 1] : nullptr;
                 // The white corner is on every shared page.
                 u32 page = tile->page;
@@ -529,9 +631,11 @@ struct Scene {
                     b = &batches[total++];
                     *b = {page, state, base + looseCount, 0};
                 }
-                Emit(g.RenderVertices, p, *tile, g.RenderAlphaRef);
+                // A few steps of the depth buffer behind the one before
+                Emit(g.RenderVertices, p, *tile, g.RenderAlphaRef, once[i] ? (once[i] - 1) * (4 / 16777215.f) : 0);
                 b->count = base + looseCount - b->first;
             }
+        }
         memcpy(&indices[base], loose.get(), looseCount * sizeof(u16));
         indexCount = base + looseCount;
         if (atlas.full)

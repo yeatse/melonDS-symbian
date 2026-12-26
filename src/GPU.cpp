@@ -154,6 +154,8 @@ void GPU::Reset() noexcept
 {
 #ifdef MELONDS_NDS_ONLY
     StepTime = UINT64_MAX;
+    MuteRetry = CountRetry = 0;
+    HBlankCounter = nullptr;
 #endif
     ScreensEnabled = false;
     ScreenSwap = false;
@@ -1315,6 +1317,7 @@ void GPU::SetHBlankIRQ() noexcept
     if (HBlankMuted)
     {
         MutedCycles += HBlankMuted;
+        if (HBlankCounter) *HBlankCounter += HBlankStep;
         return;
     }
 #endif
@@ -1378,7 +1381,11 @@ bool GPU::SkipLines(u64 until) noexcept
     }
     GPU2D_A.StepReference(count);
     GPU2D_B.StepReference(count);
-    if (HBlankMuted && (DispStat[0] & (1<<4))) MutedCycles += HBlankMuted * count;
+    if (HBlankMuted && (DispStat[0] & (1<<4)))
+    {
+        MutedCycles += HBlankMuted * count;
+        if (HBlankCounter) *HBlankCounter += HBlankStep * count;
+    }
     else SetHBlankIRQ();
     if (DispStat[1] & (1<<4)) NDS.SetIRQ(1, IRQ_HBlank);
     VCount = last;
@@ -1440,12 +1447,35 @@ void GPU::RestoreStep() noexcept
     StepTime = NDS.EventPending(Event_LCD) ? event.Timestamp : UINT64_MAX;
     StepKind = event.FuncID;
     StepLine = event.Param;
+    MuteRetry = CountRetry = 0;
+    HBlankCounter = nullptr;
+}
+
+void GPU::StartCounting() noexcept
+{
+    if (StepTime < CountRetry) return;
+#ifdef __SYMBIAN32__
+    HBlankCounter = belle::rec::Counting(NDS.ARM9, IRQ_HBlank, HBlankStep);
+#endif
+    HBlankMuted = HBlankCounter != nullptr;
+    HBlankHeard = !HBlankMuted;
+    CountDelay = HBlankMuted ? 1 : std::min(CountDelay * 2, 64u);
+    CountRetry = HBlankMuted ? 0 : StepTime + CountDelay * LINE_CYCLES;
+}
+
+void GPU::StopCounting() noexcept
+{
+    Sync();
+    HBlankCounter = nullptr;
+    Replan();
 }
 
 // Time of the next step that has to happen on time
 u64 GPU::NextNotable() noexcept
 {
     HBlankMuted = 0;
+    HBlankCounter = nullptr;
+    HBlankHeard = false;
     if (StepKind == LCD_FinishFrame) return StepTime;
     const u32 line = VCount;
     // Someone plays with the line counter, or the display needs a transfer
@@ -1457,7 +1487,15 @@ u64 GPU::NextNotable() noexcept
     if ((DispStat[0] & (1<<4)) && (NDS.IE[0] & (1<<IRQ_HBlank)))
     {
 #ifdef __SYMBIAN32__
-        HBlankMuted = belle::rec::Unmoved(NDS.ARM9, IRQ_HBlank);
+        if (StepTime >= MuteRetry)
+        {
+            HBlankMuted = belle::rec::Unmoved(NDS.ARM9, IRQ_HBlank);
+            MuteDelay = HBlankMuted ? 1 : std::min(MuteDelay * 2, 64u);
+            MuteRetry = HBlankMuted ? 0 : StepTime + MuteDelay * LINE_CYCLES;
+        }
+        // Right after an interrupt it is too early, see Rest.
+        if (!HBlankMuted && NDS.ARM9.Halted == 1 && !NDS.HaltInterrupted(0)) StartCounting();
+        HBlankHeard = !HBlankMuted;
 #endif
         irq |= !HBlankMuted;
     }

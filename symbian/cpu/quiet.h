@@ -6,6 +6,9 @@
 // writes to its stack go to a copy, any other write has to store the value that
 // is there already, and devices are out of bounds except for the interrupt
 // flags. Whatever it does not know counts as an effect.
+//
+// The one exception is a word that the handler counts up without a look at it.
+// Everything else is as before then, so the next interrupts do the same.
 #include <cstdint>
 #include <cstring>
 
@@ -19,7 +22,12 @@ template <class Memory> class Quiet {
 public:
     // Memory: const u8 *Page(u32 addr), the plain page behind an address or
     // null, bool Skip(u32 &pc), which may step over known code.
-    explicit Quiet(Memory &memory) : memory(memory) {}
+    // counter: address of a word that may be counted up
+    explicit Quiet(Memory &memory, u32 counter = 0) : memory(memory), counter(counter) {}
+    // The word whose change was the reason that Run failed, or 0
+    u32 Changed() const { return changed; }
+    // What Run added to the counter
+    u32 Step() const { return step; }
 
     // The handler starts at pc with the stack at sp to serve one interrupt.
     // Returns the number of instructions it takes, or 0 if it has an effect.
@@ -37,7 +45,7 @@ public:
         at = pc & ~1u;
         for (u32 n = 0; n < Limit; ++n) {
             if ((at & ~3u) == Home)
-                return r[13] == sp ? n : 0;
+                return r[13] == sp && (!counter || (counted && (held < 4 || held == 12 || held == None))) ? n : 0;
             if (!(thumb ? Thumb() : Arm()))
                 return 0;
         }
@@ -45,7 +53,7 @@ public:
     }
 
 private:
-    static constexpr u32 StackBytes = 256, Limit = 400, Home = 0xfffffff0;
+    static constexpr u32 StackBytes = 256, Limit = 400, Home = 0xfffffff0, None = 16;
     Memory &memory;
     alignas(4) u8 stack[StackBytes];
     u32 r[16]{}, base = 0, at = 0, request = 0;
@@ -53,6 +61,9 @@ private:
     const u8 *host = nullptr;
     u32 codePage = ~0u;
     const u8 *code = nullptr;
+    u32 counter, changed = 0, step = 0;
+    u32 held = None; // register with the value of the counter
+    bool counted = false;
     bool thumb = false, n = false, z = false, c = false, v = false;
 
     const u8 *Look(u32 addr) {
@@ -89,7 +100,7 @@ private:
             return false;
         }
         const u8 *p = Look(addr);
-        if (!p)
+        if (!p || (counter && (addr & ~3u) == counter))
             return false;
         value = 0;
         memcpy(&value, p, size);
@@ -105,7 +116,66 @@ private:
             return true;
         }
         const u8 *p = Look(addr);
-        return p && !memcmp(p, &value, size);
+        if (!p || (counter && (addr & ~3u) == counter))
+            return false;
+        if (!memcmp(p, &value, size))
+            return true;
+        if (size == 4)
+            changed = addr;
+        return false;
+    }
+    enum class Use { No, Counts, Looks };
+    // Follows the counter through "ldr, add, str". Any other use of its value
+    // may decide what the handler does.
+    Use Follow(u32 op) {
+        const u32 rn = op >> 16 & 15, rd = op >> 12 & 15, kind = op >> 25 & 7;
+        const bool load = op & (1 << 20);
+        if ((op & 0x0f600000) == 0x05000000 && rn != 15 && rn != held) { // ldr, str with an offset
+            const u32 by = op & 4095;
+            if ((op & (1 << 23) ? r[rn] + by : r[rn] - by) == counter) {
+                if (load && held == None && !counted && rd != 15) {
+                    held = rd;
+                    return Use::Counts;
+                }
+                if (load || rd != held || counted)
+                    return Use::Looks;
+                counted = true;
+                return Use::Counts;
+            }
+        }
+        if (held == None)
+            return Use::No;
+        if (rn == held && rd == held && !counted &&
+            ((op & 0x0ff00000) == 0x02800000 || (op & 0x0ff00000) == 0x02400000)) { // add, sub
+            const u32 by = op >> 7 & 30, imm = op & 255, value = by ? imm >> by | imm << (32 - by) : imm;
+            step += op & (1 << 23) ? value : 0 - value;
+            return Use::Counts;
+        }
+        bool lost = false; // something else is in the register now
+        switch (kind) {
+        case 1: // data processing with a constant
+            if (rn == held)
+                return Use::Looks;
+            lost = rd == held && (op >> 23 & 3) != 2;
+            break;
+        case 2:
+            if (rn == held || (rd == held && !load))
+                return Use::Looks;
+            lost = rd == held;
+            break;
+        case 4:
+            if (rn == held || ((op >> held & 1) && !load))
+                return Use::Looks;
+            lost = op >> held & 1;
+            break;
+        case 5: break;
+        default:
+            if (rn == held || rd == held || (op >> 8 & 15) == held || (op & 15) == held)
+                return Use::Looks;
+        }
+        if (lost)
+            held = None;
+        return Use::No;
     }
     bool Holds(u32 cond) const {
         bool yes;
@@ -188,7 +258,7 @@ private:
 
     bool Arm() {
         u32 op;
-        if (memory.Skip(at))
+        if (held == None && memory.Skip(at))
             return true;
         if (!Fetch(at, 4, op))
             return false;
@@ -206,6 +276,9 @@ private:
         }
         if (!Holds(cond))
             return true;
+        if (counter)
+            if (const Use use = Follow(op); use != Use::No)
+                return use == Use::Counts;
         if ((op & 0x0fffffd0) == 0x012fff10) { // BX, BLX
             const u32 to = reg(rm);
             if (op & 0x20)
@@ -332,7 +405,7 @@ private:
 
     bool Thumb() {
         u32 op;
-        if (!Fetch(at, 2, op))
+        if (held != None || !Fetch(at, 2, op))
             return false;
         const u32 pc = at;
         at += 2;

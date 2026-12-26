@@ -34,7 +34,8 @@ constexpr Plan plans[2] = {
       {52, 126, 80, 34, L, u"L", 0}, {300, 126, 80, 34, R, u"R", 0},
       {40, 338, 62, 28, Select, u"SELECT", 12}, {312, 338, 62, 28, Start, u"START", 12}}}};
 const Plan *plan = plans;
-Canvas idle{0, 0}, held{0, 0}, shown{0, 0}, patch{0, 0};
+Canvas idle{0, 0}, held{0, 0}, shown{0, 0};
+std::vector<ui::Color> packed;
 State current;
 constexpr unsigned Cross = Right | Left | Up | Down;
 
@@ -118,28 +119,19 @@ void cross(Canvas &c, bool down) {
             glyph(c, x, y, std::max(tip - 8 - along, (along - tip) * .707f + across * .707f), down);
         }
 }
-struct Box {
-    int l = 4096, t = 4096, r = 0, b = 0;
-    void Add(int x, int y, int w, int h) {
-        l = std::min(l, std::max(0, x));
-        t = std::min(t, std::max(0, y));
-        r = std::max(r, std::min(shown.w, x + w));
-        b = std::max(b, std::min(shown.h, y + h));
-    }
-};
 // The corners outside the radius belong to the neighbors
-void copy(const Canvas &from, Box &box, int x, int y, int w, int h, int radius = 0) {
-    Box part;
-    part.Add(x, y, w, h);
-    for (int j = part.t; j < part.b; ++j) {
+void copy(const Canvas &from, std::vector<Patch> &out, int x, int y, int w, int h, int radius = 0) {
+    const int left = std::max(0, x), right = std::min(shown.w, x + w);
+    const int top = std::max(0, y), bottom = std::min(shown.h, y + h);
+    for (int j = top; j < bottom; ++j) {
         const int dy = std::max(y + radius - j - 1, j - (y + h - radius));
         int cut = 0;
         while (dy > 0 && cut < radius && (radius - cut) * (radius - cut) + dy * dy > radius * radius)
             ++cut;
-        const int l = std::max(part.l, x + cut), r = std::min(part.r, x + w - cut);
+        const int l = std::max(left, x + cut), r = std::min(right, x + w - cut);
         if (l < r) std::copy_n(from.pixels.data() + j * from.w + l, r - l, shown.Row(j) + l);
     }
-    box.Add(x, y, w, h);
+    out.push_back({left, top, right - left, bottom - top});
 }
 } // namespace
 
@@ -156,16 +148,16 @@ void Build(bool landscape) {
         cross(*canvas, down);
         for (const auto &k : plan->keys) key(*canvas, k, down);
     }
-    shown = patch = idle;
+    shown = idle;
     current = {};
 }
 
-Patch Update(const State &state, bool all, const Patch &more) {
+std::vector<Patch> Update(const State &state, bool all) {
     const unsigned changed = state.buttons ^ current.buttons;
-    Box box;
+    std::vector<Patch> out;
     for (const auto &k : plan->keys)
         if (changed & k.button)
-            copy(state.buttons & k.button ? held : idle, box, k.x - k.w / 2 - 2, k.y - k.h / 2 - 2,
+            copy(state.buttons & k.button ? held : idle, out, k.x - k.w / 2 - 2, k.y - k.h / 2 - 2,
                  k.w + 4, k.h + 4, std::min(k.w, k.h) / 2 + 2);
     // An arm lights up from the hub outwards, and diagonals light two.
     const struct {
@@ -177,12 +169,12 @@ Patch Update(const State &state, bool all, const Patch &more) {
         const int reach = plan->arm - plan->half + 2, wide = plan->half * 2;
         const int x = plan->crossX + (a.x > 0 ? plan->half : a.x < 0 ? -plan->half - reach : -plan->half);
         const int y = plan->crossY + (a.y > 0 ? plan->half : a.y < 0 ? -plan->half - reach : -plan->half);
-        copy(state.buttons & a.button ? held : idle, box, x, y, a.x ? reach : wide,
+        copy(state.buttons & a.button ? held : idle, out, x, y, a.x ? reach : wide,
              a.y ? reach : wide);
     }
     if (all || state.rate != current.rate || state.mic != current.mic ||
         state.volume != current.volume) {
-        copy(idle, box, plan->infoX - 50, plan->infoY - 16, 100, 32);
+        copy(idle, out, plan->infoX - 50, plan->infoY - 16, 100, 32);
         if (state.volume >= 0)
             Meter(shown, plan->infoX, plan->infoY, state.volume);
         else if (state.rate >= 0) {
@@ -195,13 +187,16 @@ Patch Update(const State &state, bool all, const Patch &more) {
                         state.mic == State::MicOn ? ui::Live : ui::Soft);
     }
     current = state;
-    if (all) return {0, 0, shown.w, shown.h, shown.pixels.data()};
-    if (box.l >= box.r) return {};
-    if (more.data) box.Add(more.x, more.y, more.w, more.h);
-    // GLES 2 uploads tightly packed rows only
-    auto *out = patch.pixels.data();
-    for (int y = box.t; y < box.b; ++y) out = std::copy(shown.Row(y) + box.l, shown.Row(y) + box.r, out);
-    return {box.l, box.t, box.r - box.l, box.b - box.t, patch.pixels.data()};
+    if (all) return {{0, 0, shown.w, shown.h}};
+    return out;
+}
+
+const std::uint32_t *Pixels(const Patch &p) {
+    if (p.w == shown.w) return shown.Row(p.y);
+    packed.clear();
+    for (int y = p.y; y < p.y + p.h; ++y)
+        packed.insert(packed.end(), shown.Row(y) + p.x, shown.Row(y) + p.x + p.w);
+    return packed.data();
 }
 
 bool Owns(int x, int y) {

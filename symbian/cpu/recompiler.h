@@ -54,11 +54,12 @@ struct Context {
     u8 *math;       // registers of the math unit, then "pending" of both parts
     u32 finish;     // helper that calculates what is pending
     u32 *bank[16];  // r13, r14 and SPSR by the low bits of the mode, null for user, system and FIQ
+    u32 *half;      // set between both words of a vertex, see GPU3D::PortHalf
 };
 enum : u32 {
     CRegs = 0, CCpsr = 4, CTable = 8, CHash = 12, CLoad = 16, CStore = 20, CMulti = 24,
     CAbort = 28, CCycles = 32, CPC = 36, CAux = 40, CSpecial = 44, CIrq = 48,
-    CIme = 52, CIe = 56, CIf = 60, CGx = 64, CMiss = 68, CMath = 72, CFinish = 76, CBank = 80,
+    CIme = 52, CIe = 56, CIf = 60, CGx = 64, CMiss = 68, CMath = 72, CFinish = 76, CBank = 80, CHalf = 144,
 };
 
 // Exit reasons in Context::aux. Anything else is the address of a branch
@@ -298,6 +299,8 @@ struct Stubs {
     u32 mode, back;
     // Like mathStore for the ports of the geometry engine
     u32 command;
+    // The end of a block behind a store that has started a DMA transfer
+    u32 suspend;
     static constexpr u32 Slot(unsigned reg) { return reg ? reg - 2 : 0; } // r0, r3-r11
 };
 
@@ -307,7 +310,7 @@ struct Stubs {
 // word becomes a branch to code that EmitSlow makes for this place.
 struct Site {
     u32 at;   // word offset of the first word in the arena
-    u32 pc;
+    u32 pc;   // bit 0 selects Thumb
     u32 info; // see Access::Pack
     u32 list; // registers of a multiple transfer
     u8 addr, words; // host register, length of the transfer
@@ -556,6 +559,16 @@ inline Stubs EmitStubs(Assembler &a) {
     a.Put(0xe3a01000 | Aborted);
     a.Put(0xe5821000 | CAux);
     a.B(leave);
+
+    // A store returns here if the CPU has to wait before the next instruction,
+    // whose address is in the frame.
+    s.suspend = a.used;
+    a.Put(0xe89d0ff0);              // ldmia sp,{r4-r11}
+    a.Load(0, 60);
+    a.Load(1, Flags);
+    a.RestoreFlags(1);
+    a.Put(0xe3a01000 | Slice);
+    a.B(s.exit);
 
     // r0 = guest address with the Thumb bit, cycles already charged
     s.dispatch = a.used;
@@ -824,32 +837,49 @@ inline Stubs EmitStubs(Assembler &a) {
         a.Put(0x13100000 | (PushBytes - 8) >> 2 | 15 << 8); // tstne r0,#PushBytes-8
         const u32 full = a.B(0, 0);
         a.Put(0xe2400008);          // sub r0,r0,#8
-        a.Put(0xe1b0ef8e);          // movs lr,lr,lsl #31
+        a.Put(0xe1b0ef0e);          // movs lr,lr,lsl #30
+        const u32 vertex = a.B(0, 0);
         a.Put(0xe1a02122);          // mov r2,r2,lsr #2
         a.Put(0x44802004);          // strmi r2,[r0],#4
         a.Put(0x24801004);          // strcs r1,[r0],#4
+        const u32 done = a.used;
         a.Put(0xe58c0000 | CGx);
         a.Load(12, Cycles);
         a.Load(14, Link);
         a.Load(2, Table);
         a.Put(0xe28ef008);          // add pc,lr,#8
+        // VTX_16 takes two words. The number goes in front of the first.
+        a.Fix(vertex);
+        a.Put(0xe59ce000 | CHalf);  // ldr lr,[r12,#..]
+        a.Put(0xe59e2000);          // ldr r2,[lr]
+        a.Put(0xe2322001);          // eors r2,r2,#1
+        a.Put(0xe58e2000);          // str r2,[lr]
+        a.Put(0x13a02023);          // movne r2,#0x23
+        a.Put(0x14802004);          // strne r2,[r0],#4
+        a.Put(0xe4801004);          // str r1,[r0],#4
+        a.B(done);
         a.Fix(full);
         a.Put(0xe2820301);          // add r0,r2,#0x04000000
         a.Put(0xe2800b01);          // add r0,r0,#0x400
         a.Load(12, Cycles);
         a.Load(14, Link);
         a.B(s.store);
-        // By command: 1 sends its number, 2 the value. The others have more
-        // than one parameter or do more than draw.
+        // By command: bit 1 sends its number, bit 2 the value, bit 0 tells
+        // them from the vertex. The others have more than one parameter or do
+        // more than draw.
         if (!a.failed)
             a.out[table] |= (a.used - table - 2) * 4;
         constexpr auto kind = [](u32 c) -> u32 {
             if (c < 0x10)
-                return 2;
+                return 5;
             if (c == 0x11 || c == 0x15 || c == 0x41)
-                return 1;
-            return c == 0x10 || (c >= 0x12 && c <= 0x14) || (c >= 0x20 && c <= 0x2b && c != 0x23) ||
-                   (c >= 0x30 && c <= 0x33) || c == 0x40 ? 3 : 0;
+                return 3;
+            if (c == 0x23)
+                return 8;
+            return c == 0x10 || (c >= 0x12 && c <= 0x14) || (c >= 0x20 && c <= 0x2b) || (c >= 0x30 && c <= 0x33) ||
+                           c == 0x40
+                       ? 7
+                       : 0;
         };
         for (u32 c = 0; c < 0x74; c += 4)
             a.Put(kind(c) | kind(c + 1) << 8 | kind(c + 2) << 16 | kind(c + 3) << 24);
@@ -1966,7 +1996,7 @@ private:
                     a.Move(1, HostOf(f.rd));
             }
             a.BL(Stub(to));
-            a.Put(f.pc);
+            a.Put(f.pc | u32(thumb));
             a.Put(Access::Pack(f.cost, f.rd, f.access) | f.list << 20);
             if (f.kind == Fix::SlowLoad && f.rd != 15) {
                 Commit(f.rd, 0);
@@ -2587,7 +2617,7 @@ private:
                           : kind == Access::Half || kind == Access::SHalf ? 1 : 0;
         const bool flags = i.live != 0;
         Reach(stubs.guard[align][Stubs::Slot(addr)][flags],
-              {.pc = i.pc, .info = Access::Pack(cost, rd, kind), .addr = u8(addr), .load = load, .flags = flags,
+              {.pc = i.pc | u32(thumb), .info = Access::Pack(cost, rd, kind), .addr = u8(addr), .load = load, .flags = flags,
                .unsure = unsure, .assumed = !unsure && !(Aligned(rn) && immediate), .far = Stack(rn)});
         // What the block may rely on from here
         const bool shown = load && kind == Access::Word && evenAccess;
@@ -2814,7 +2844,7 @@ private:
             addr = 0;
         }
         const bool flags = i.live != 0;
-        const Site site{.pc = i.pc, .info = cost, .list = regs, .addr = 0, .load = load, .multi = true, .flags = flags, .unsure = rn != 13, .far = Stack(rn)};
+        const Site site{.pc = i.pc | u32(thumb), .info = cost, .list = regs, .addr = 0, .load = load, .multi = true, .flags = flags, .unsure = rn != 13, .far = Stack(rn)};
         if (direct) {
             if (!load) {
                 Constant(14, port.host);

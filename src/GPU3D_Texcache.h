@@ -4,7 +4,9 @@
 #include "types.h"
 #include "GPU.h"
 
+#include <algorithm>
 #include <assert.h>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -173,7 +175,7 @@ public:
                 it++;
                 continue;
             invalidate:
-                FreeTextures[entry.WidthLog2][entry.HeightLog2].push_back(entry.Texture);
+                Retire(entry);
 
                 //printf("invalidating texture %d\n", entry.ImageDescriptor);
 
@@ -225,48 +227,62 @@ public:
         entry.TextureRAMStart[0] = addr;
         entry.WidthLog2 = widthLog2;
         entry.HeightLog2 = heightLog2;
+        entry.Format = (u32)key & ~0xFFFF;
+
+        if (fmt == 7)
+            entry.TextureRAMSize[0] = width*height*2;
+        else if (fmt == 5)
+        {
+            entry.TextureRAMSize[0] = width*height/16*4;
+            entry.TextureRAMStart[1] = 0x20000 + ((addr & 0x1FFFC) >> 1) + (addr >= 0x40000 ? 0x10000 : 0);
+            entry.TextureRAMSize[1] = width*height/16*2;
+        }
+        else
+            entry.TextureRAMSize[0] = width*height * (fmt == 2 ? 2 : fmt == 3 ? 4 : 8) / 8;
+        for (int i = 0; i < 2; i++)
+        {
+            if (entry.TextureRAMSize[i])
+                entry.TextureHash[i] = MaskedHash(GPU.VRAMFlat_Texture, sizeof(GPU.VRAMFlat_Texture),
+                    entry.TextureRAMStart[i], entry.TextureRAMSize[i]);
+        }
+        const u32 palStart = (fmt == 2 ? palBase*8 : palBase*16) & 0x1FFFF;
+
+        if (Revive(entry, palStart))
+        {
+            textureHandle = entry.Texture.TextureID;
+            layer = entry.Texture.Layer;
+            helper = &Cache.emplace(std::make_pair(key, entry)).first->second.LastVariant;
+            return;
+        }
 
         // apparently a new texture
         if (fmt == 7)
         {
-            entry.TextureRAMSize[0] = width*height*2;
-
             ConvertBitmapTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, GPU);
         }
         else if (fmt == 5)
         {
-            u32 slot1addr = 0x20000 + ((addr & 0x1FFFC) >> 1);
-            if (addr >= 0x40000)
-                slot1addr += 0x10000;
-
-            entry.TextureRAMSize[0] = width*height/16*4;
-            entry.TextureRAMStart[1] = slot1addr;
-            entry.TextureRAMSize[1] = width*height/16*2;
-            entry.TexPalStart = (palBase*16) & 0x1FFFF;
-
             u32 first, last;
-            ConvertCompressedTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, slot1addr, entry.TexPalStart, first, last, GPU);
-            entry.TexPalStart = (entry.TexPalStart + first) & 0x1FFFF;
+            ConvertCompressedTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, entry.TextureRAMStart[1], palStart, first, last, GPU);
+            entry.TexPalOffset = first;
+            entry.TexPalStart = (palStart + first) & 0x1FFFF;
             entry.TexPalSize = last - first;
         }
         else
         {
-            u32 texSize, palAddr = palBase*16, numPalEntries;
+            u32 palAddr = palStart, numPalEntries;
             switch (fmt)
             {
-            case 1: texSize = width*height; numPalEntries = 32; break;
-            case 6: texSize = width*height; numPalEntries = 8; break;
-            case 2: texSize = width*height/4; numPalEntries = 4; palAddr >>= 1; break;
-            case 3: texSize = width*height/2; numPalEntries = 16; break;
-            case 4: texSize = width*height; numPalEntries = 256; break;
+            case 1: numPalEntries = 32; break;
+            case 6: numPalEntries = 8; break;
+            case 2: numPalEntries = 4; break;
+            case 3: numPalEntries = 16; break;
+            case 4: numPalEntries = 256; break;
             }
-
-            palAddr &= 0x1FFFF;
 
             /*printf("creating texture | fmt: %d | %dx%d | %08x | %08x\n", fmt, width, height, addr, palAddr);
             svcSleepThread(1000*1000);*/
 
-            entry.TextureRAMSize[0] = texSize;
             entry.TexPalStart = palAddr;
             entry.TexPalSize = numPalEntries*2;
 
@@ -284,12 +300,6 @@ public:
             }
         }
 
-        for (int i = 0; i < 2; i++)
-        {
-            if (entry.TextureRAMSize[i])
-                entry.TextureHash[i] = MaskedHash(GPU.VRAMFlat_Texture, sizeof(GPU.VRAMFlat_Texture),
-                    entry.TextureRAMStart[i], entry.TextureRAMSize[i]);
-        }
         if (entry.TexPalSize)
             entry.TexPalHash = MaskedHash(GPU.VRAMFlat_TexPal, sizeof(GPU.VRAMFlat_TexPal),
                 entry.TexPalStart, entry.TexPalSize);
@@ -346,6 +356,8 @@ public:
             }
         }
         Cache.clear();
+        Retired.clear();
+        RetiredTexels = 0;
     }
 
 private:
@@ -363,6 +375,8 @@ private:
 
         u32 TextureRAMStart[2] {}, TextureRAMSize[2] {};
         u32 TexPalStart {}, TexPalSize {};
+        u32 TexPalOffset {}; // from the palette address of the polygon
+        u32 Format {}; // the parameters without the address
         u8 WidthLog2 {}, HeightLog2 {};
         TexArrayEntry Texture {};
 
@@ -370,6 +384,50 @@ private:
         u64 TexPalHash {};
     };
     std::unordered_map<u64, TexCacheEntry> Cache;
+
+    // Textures whose memory was overwritten, oldest first. Games stream the
+    // pictures of an animation through the same memory, so they come again.
+    static constexpr u32 MaxRetired = 256, MaxRetiredTexels = 512*1024;
+    std::deque<TexCacheEntry> Retired;
+    u32 RetiredTexels = 0;
+
+    static u32 Texels(const TexCacheEntry& entry) { return 64 << (entry.WidthLog2 + entry.HeightLog2); }
+
+    void Retire(const TexCacheEntry& entry)
+    {
+        Retired.push_back(entry);
+        RetiredTexels += Texels(entry);
+        while (Retired.size() > MaxRetired || RetiredTexels > MaxRetiredTexels)
+        {
+            const TexCacheEntry& old = Retired.front();
+            RetiredTexels -= Texels(old);
+            FreeTextures[old.WidthLog2][old.HeightLog2].push_back(old.Texture);
+            Retired.pop_front();
+        }
+    }
+
+    bool Revive(TexCacheEntry& entry, u32 palStart)
+    {
+        for (auto it = Retired.rbegin(); it != Retired.rend(); ++it)
+        {
+            if (it->Format != entry.Format || it->TextureHash[0] != entry.TextureHash[0] ||
+                it->TextureHash[1] != entry.TextureHash[1])
+                continue;
+            const u32 start = (palStart + it->TexPalOffset) & 0x1FFFF;
+            if (it->TexPalSize && MaskedHash(GPU.VRAMFlat_TexPal, sizeof(GPU.VRAMFlat_TexPal),
+                    start, it->TexPalSize) != it->TexPalHash)
+                continue;
+            entry.TexPalStart = start;
+            entry.TexPalOffset = it->TexPalOffset;
+            entry.TexPalSize = it->TexPalSize;
+            entry.TexPalHash = it->TexPalHash;
+            entry.Texture = it->Texture;
+            RetiredTexels -= Texels(entry);
+            Retired.erase(std::next(it).base());
+            return true;
+        }
+        return false;
+    }
 
     TexLoaderT TexLoader;
 

@@ -660,6 +660,11 @@ public:
     u64 StepTime = UINT64_MAX;
     // What the interrupts that did not happen would have cost the ARM9
     u32 MutedCycles = 0;
+    // While the ARM9 sleeps, and before it wakes up
+    void Rest() noexcept { if (HBlankHeard) StartCounting(); }
+    void Wake() noexcept { if (HBlankCounter) StopCounting(); }
+    void StartCounting() noexcept;
+    void StopCounting() noexcept;
 #endif
 
     void Restart3DFrame() noexcept;
@@ -910,6 +915,15 @@ private:
     // anything, so it is not called.
     u32 HBlankMuted = 0; // cycles of the ARM9 for each
     static constexpr u32 MutedLines = 32;
+    // Do not ask again all the time when it does something.
+    u64 MuteRetry = 0;
+    u32 MuteDelay = 1; // lines
+    // While the ARM9 sleeps, the handler may also count lines.
+    bool HBlankHeard = false; // the ARM9 gets the interrupt
+    u32* HBlankCounter = nullptr;
+    u32 HBlankStep = 0;
+    u64 CountRetry = 0;
+    u32 CountDelay = 1;
     bool Stepping = false;
 #endif
 

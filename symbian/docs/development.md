@@ -26,7 +26,7 @@ The SDK compiles every source file below `symbian/`. `CMakeLists.txt` takes
 | `MELONDS_HOST` | Builds the core and its tests for the computer |
 | `MELONDS_DIAGNOSTICS` | Writes logs and tries the shaders at the first start. On by default, off on GitHub; the environment variable of the same name sets the default |
 | `MELONDS_BENCH_CHECKPOINT` | Development build with snapshots, frame dumps and frame marks. Off in releases |
-| `MELONDS_COARSE_DIVISION` | Makes shader divisions wrong by this many units of 2^-23, as on the phone |
+| `MELONDS_COARSE_DIVISION` | Makes shader divisions wrong by this many units of 2^-23, and vertices and interpolation as coarse as on the phone |
 
 Every push builds the package on GitHub (`.github/workflows/symbian.yml`). The
 artifact `melonds-<commit>` holds the unsigned package; `melonds-<commit>-elf`

@@ -23,7 +23,9 @@ progress of a game, never frame checksums against upstream.
 - Some games leave the HBlank interrupt on although its handler only walks an
   empty list. `quiet.h` tries the handler on a copy. If it would change
   nothing, the interrupts of the next 32 lines are not delivered, but their
-  time is still charged. Without that, animations run ahead.
+  time is still charged. Without that, animations run ahead. A handler that also
+  counts lines in a word it never looks at is skipped as long as the ARM9 sleeps
+  in `IntrWait`. `GPU::Wake` brings the word up to date before the ARM9 goes on.
 
 ## Recompiler (`cpu/`)
 
@@ -54,6 +56,9 @@ register numbers. The interpreter handles what is rare.
 - **Geometry commands**, also those written to ports, wait in a buffer until the
   program touches a related register, VBlank comes near or a DMA starts
   (`Queue`, `Drain`, `Ordered`).
+- **DMA** halts the ARM9 at the store that starts it. Since blocks go on behind
+  branches that are not taken, `Slow::Suspend` leaves the block right there. The
+  next instructions may already write to the channel.
 - **Mode changes** and returns from interrupts are shared stubs. User mode, FIQ
   and a pending interrupt go to C++.
 - **Library functions** of the NitroSDK are recognized by their code
@@ -110,8 +115,14 @@ has to be made in `meshVS` as well.
 - Edge marking, fog and shadows need depth and polygon ID. Only frames that use
   them draw the opaque polygons again into an attribute texture. Shadow
   volumes do not use a stencil.
-- Vertices move by almost half a pixel, so that GL samples where the DS does.
+- Vertices move by 0.4 pixels, so that GL samples where the DS does. The GPU
+  cuts them off to 1/16 of a pixel towards the middle of the screen. More than
+  0.4375 becomes one half in the left and upper half of the picture, where
+  samples then fall on the borders of texels and tiles show seams.
   W-buffer depth becomes `1 - near / w`, which is linear on the screen.
+- The DS does not blend a translucent polygon over another one with the same ID.
+  `Scene::Group` finds such groups that overlap and lets the depth buffer keep
+  them apart, unless something behind the group follows.
 
 The picture differs from the DS in a few pixels and has no antialiasing. The
 CPU rasterizer of melonDS still draws frames whose clear plane is a bitmap and
@@ -157,7 +168,14 @@ packs are not reliable on the phone, so captures never become tiles there.
 If a texture or buffer changes while the GPU still reads it, the driver waits or
 copies all of it. Pages of the atlas, the buffer of meshes and the picture of
 the keys therefore have two or three copies. A change goes to one that the GPU
-is done with, and the others catch up when it is their turn.
+is done with, and the others catch up when it is their turn. The keys go up as one
+small box for each that changed. The first pages of the atlas are made at the
+start, as a new one seems to take the phone about 40 ms.
+
+Games stream the pictures of an animation through the same memory. When a texture
+is overwritten, `Texcache` therefore keeps its picture for a while (`Retire`) and
+finds it again by the checksums of texels and palette (`Revive`), without decoding
+or uploading it.
 
 ### Memory
 

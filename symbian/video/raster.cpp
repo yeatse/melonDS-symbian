@@ -48,6 +48,12 @@ struct Raster {
     }
     bool Init() {
         ResetTextures();
+        // A new page takes the phone up to 40 ms, too long during a game.
+        for (bool hot : {false, false, true}) {
+            const u32 side = hot ? Atlas::HotSide : Atlas::Side;
+            if (atlas.AddPage(side, side, hot))
+                atlas.Whiten(atlas.pages.back());
+        }
         glGenTextures(1, &target);
         glBindTexture(GL_TEXTURE_2D, target);
         for (GLenum filter : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER})

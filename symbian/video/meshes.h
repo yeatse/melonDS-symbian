@@ -34,7 +34,7 @@ void main(){
         at=p.xy/p.w*vec2(128.,96.);
         at=floor(at+.002)-at;
     }
-    p.xy+=(at+.47)*vec2(1./128.,1./96.)*p.w;
+    p.xy+=(at+.4)*vec2(1./128.,1./96.)*p.w;
     gl_Position=p;
     vec3 l=floor(min(m[j+6].rgb+m[j+5].rgb*max(dot(shape.xyz,m[j+4].xyz),0.),31.)+.01);
     v=vec4(color.rgb+step(0.,shape.w)*(l*2.+sign(l)),color.a);

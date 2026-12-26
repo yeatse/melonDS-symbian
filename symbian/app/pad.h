@@ -2,6 +2,7 @@
 #pragma once
 #include "ui.h"
 #include <cstdint>
+#include <vector>
 
 namespace belle::pad {
 enum Button : unsigned {
@@ -28,14 +29,16 @@ struct State {
     bool operator==(const State &) const = default;
 };
 struct Patch {
-    int x = 0, y = 0, w = 0, h = 0;
-    const std::uint32_t *data = nullptr;
+    int x, y, w, h;
+    bool operator==(const Patch &) const = default;
 };
 void Build(bool landscape);
-// Draws a state over the previous one and returns the smallest box around
-// all changes and the box given, or the whole pad. Without any change there
-// is no data.
-Patch Update(const State &state, bool all, const Patch &more = {});
+// Draws a state over the previous one and returns a box for each part that
+// changed, or the whole pad. One box around all of them would soon be the whole
+// pad as well, whose upload takes the phone 10 ms.
+std::vector<Patch> Update(const State &state, bool all);
+// The rows of a box without gaps, as GLES 2 wants them. Valid until the next call.
+const std::uint32_t *Pixels(const Patch &patch);
 unsigned Hit(int x, int y);
 // Whether a finger lands on the direction pad, and what it means there. It keeps
 // steering when it slides off, so the position may be anywhere.

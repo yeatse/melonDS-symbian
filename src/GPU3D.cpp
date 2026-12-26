@@ -272,6 +272,7 @@ void GPU3D::Reset() noexcept
     PosMatrixStackPointer = 0;
     TexMatrixStackPointer = 0;
 
+    PortHalf = 0;
     NumCommands = 0;
     CurCommand = 0;
     ParamCount = 0;
@@ -378,6 +379,7 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     file->Var32(&CurCommand);
     file->Var32(&ParamCount);
     file->Var32(&TotalParams);
+    if (!file->Saving) PortHalf = NumCommands && (CurCommand & 0xFF) == 0x23 && ParamCount == 1;
 
     file->Var32(&NumPushPopCommands);
     file->Var32(&NumTestCommands);
@@ -1343,6 +1345,18 @@ static __attribute__((noinline)) u32 Clip(ClipSpace& space, const Vertex* const*
     return count;
 }
 
+// A line of the cache that is written in one go need not be read first. In
+// pieces it takes the phone 280 ns instead of 35.
+static inline void StoreLine(GeoPolygon* out, const GeoPolygon& in) noexcept
+{
+#if defined(__arm__) && !defined(__thumb__)
+    asm volatile("ldmia %1, {r3-r10}\n"
+                 "stmia %0, {r3-r10}" :: "r"(out), "r"(&in) : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "memory");
+#else
+    *out = in;
+#endif
+}
+
 // "beyond" has a bit for each plane of the view volume that some vertex is
 // outside of.
 void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
@@ -1412,7 +1426,7 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
         return;
     }
 
-    GeoPolygon* const poly = &CurPolygonRAM[NumPolygons];
+    alignas(8) GeoPolygon poly {};
     GeoVertex* out = &CurVertexRAM[NumVertices];
     const bool wbuffer = FlushAttributes & 0x2;
     if (__builtin_expect(ScreenDirty, 0))
@@ -1434,12 +1448,12 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
         if (i < clipstart && nverts == sides)
         {
             v = &CurVertexRAM[reused[i]];
-            poly->Offset[i] = reused[i] - NumVertices;
+            poly.Offset[i] = reused[i] - NumVertices;
             point = (u32)v->X | (u32)v->Y << 16;
         }
         else
         {
-            poly->Offset[i] = out - &CurVertexRAM[NumVertices];
+            poly.Offset[i] = out - &CurVertexRAM[NumVertices];
             point = FinishVertex(out++, final[i], &CurScreen);
         }
         const u32 w = v->W;
@@ -1478,18 +1492,20 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
 
     const u32 key = ybot << 8 | ytop | (flags & GeoPolygon::Translucent ? 0x10000 : 0);
     PolygonKeys[(CurRAMBank ? 2048 : 0) + NumPolygons] = key << 11 | NumPolygons;
-    poly->Attr = CurPolygonAttr;
-    poly->TexParam = TexParam;
-    poly->TexPalette = TexPalette;
-    poly->SortKey = key;
-    poly->NumVertices = nverts;
-    poly->Type = polytype;
-    poly->Flags = flags;
-    poly->Base = NumVertices;
+    poly.Attr = CurPolygonAttr;
+    poly.TexParam = TexParam;
+    poly.TexPalette = TexPalette;
+    poly.SortKey = key;
+    poly.NumVertices = nverts;
+    poly.Type = polytype;
+    poly.Flags = flags;
+    poly.Base = NumVertices;
+    GeoPolygon* const stored = &CurPolygonRAM[NumPolygons];
+    StoreLine(stored, poly);
     NumVertices = out - CurVertexRAM;
     NumPolygons++;
 
-    if (PolygonMode >= 2) LastStripPolygon = poly;
+    if (PolygonMode >= 2) LastStripPolygon = stored;
 }
 
 // The vertex buffer holds a whole triangle or quad.
@@ -2187,6 +2203,7 @@ void GPU3D::PrepareLightVectors() noexcept
 {
     if (LightsDirty) PrepareLights();
     LightVectorsDirty = false;
+    Lights.Normal = ~0u;
     for (u32 n = 0; n < Lights.Count; n++)
     {
         auto& on = Lights.On[n];
@@ -2209,6 +2226,12 @@ void GPU3D::Light(u32 normal) noexcept
     {
         Latch.TexCoords[0] = RawTexCoords[0] + (((s64)x*TexMatrix[0] + (s64)y*TexMatrix[4] + (s64)z*TexMatrix[8]) >> 21);
         Latch.TexCoords[1] = RawTexCoords[1] + (((s64)x*TexMatrix[1] + (s64)y*TexMatrix[5] + (s64)z*TexMatrix[9]) >> 21);
+    }
+    normal &= 0x3FFFFFFF;
+    if (Lights.Normal == normal)
+    {
+        memcpy(Latch.Color, Lights.Color, sizeof(Lights.Color));
+        return;
     }
     s32 r = Lights.Base[0], g = Lights.Base[1], b = Lights.Base[2];
     const bool shiny = Lights.Shiny;
@@ -2249,6 +2272,8 @@ void GPU3D::Light(u32 normal) noexcept
     Latch.Color[0] = color(r);
     Latch.Color[1] = color(g);
     Latch.Color[2] = color(b);
+    Lights.Normal = normal;
+    memcpy(Lights.Color, Latch.Color, sizeof(Lights.Color));
 }
 #else
 void GPU3D::CalculateLighting() noexcept
@@ -3201,6 +3226,7 @@ void GPU3D::ExecuteCommand() noexcept
                         for (int i = 0; i < 128; i += 4)
                         {
                             u32 val = ExecParams[i >> 2];
+                            Lights.Normal = ~0u;
                             ShininessTable[i + 0] = val & 0xFF;
                             ShininessTable[i + 1] = (val >> 8) & 0xFF;
                             ShininessTable[i + 2] = (val >> 16) & 0xFF;
@@ -4782,6 +4808,15 @@ void GPU3D::Write32(u32 addr, u32 val) noexcept
         if (addr < 0x04000440)
         {
             WriteToGXFIFO(val);
+            return;
+        }
+        // Goes the way of the packed commands, where translated code sends
+        // its vertices too.
+        if (addr == 0x0400048C)
+        {
+            const u32 words[2] = {0x23, val};
+            PortHalf ^= 1;
+            for (u32 at = !PortHalf; at < 2;) at += Feed(words + at, 2 - at);
             return;
         }
         Command((addr & 0x1FC) >> 2, val);
