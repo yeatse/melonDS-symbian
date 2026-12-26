@@ -2163,16 +2163,14 @@ void NDS::DivDone(u32 param)
                 *(s64*)&DivQuotient[0] = 0x8000000000000000;
                 *(s64*)&DivRemainder[0] = 0;
             }
-#ifdef __SYMBIAN32__
-            else if (belle::math_unit::Divide(num, den, *(s64*)DivQuotient, *(s64*)DivRemainder))
-            {
-                // Result becomes visible at the original scheduled event.
-            }
-#endif
             else
             {
+#ifdef __SYMBIAN32__
+                belle::math_unit::Divide(num, den, *(s64*)DivQuotient, *(s64*)DivRemainder);
+#else
                 *(s64*)&DivQuotient[0] = (s64)(num / den);
                 *(s64*)&DivRemainder[0] = (s64)(num % den);
+#endif
             }
         }
         break;

@@ -32,7 +32,6 @@ void Settings::Load(RFs &fs) {
         };
         volume = number("volume=", volume, 10);
         rate = number("fps=", rate, 1);
-        landscape = number("landscape=", landscape, 1);
         if (const char *at = std::strstr(p, "swapped=")) {
             char *next = const_cast<char *>(at + 8);
             while (swapped.size() < MaxSwapped) {
@@ -49,8 +48,7 @@ void Settings::Save(RFs &fs) const {
     RFile file;
     if (file.Replace(fs, paths::Private(SettingsName), EFileWrite)) return;
     char text[1024];
-    int n = std::snprintf(text, sizeof(text), "volume=%d fps=%d landscape=%d swapped=", volume, rate,
-                          landscape);
+    int n = std::snprintf(text, sizeof(text), "volume=%d fps=%d swapped=", volume, rate);
     for (unsigned code : swapped) n += std::snprintf(text + n, sizeof(text) - n, "%08x ", code);
     n += std::snprintf(text + n, sizeof(text) - n, "\r\n");
     file.Write(TPtrC8(reinterpret_cast<const TUint8 *>(text), n));
@@ -83,7 +81,6 @@ struct Item {
     bool Settings::*value;
 };
 constexpr Item items[] = {{u"Resume", nullptr},
-                          {u"Landscape", &Settings::landscape},
                           {u"Frame rate", &Settings::rate},
                           {u"Back to library", nullptr}};
 constexpr int Count = std::size(items), SheetHeight = First + Count * RowHeight + 16;
@@ -110,7 +107,6 @@ Choice Menu(RFs &fs, Display &display) {
     Sprite sheet;
     Input input;
     input.page = true;
-    display.Turn(settings.landscape);
     display.ResetInput();
     int pressed = -1, focus = -1;
     unsigned held = 0;
@@ -123,14 +119,17 @@ Choice Menu(RFs &fs, Display &display) {
             User::After(80000);
             continue;
         }
-        if (input.refresh) redraw = true;
+        if (input.refresh) { // perhaps the window turned
+            redraw = true;
+            pressed = -1;
+        }
         input.refresh = false;
         if (const int now = volume::Shown(); now != level) {
             level = now;
             redraw = true;
         }
         const auto &t = input.touch;
-        const auto size = layout::Size(settings.landscape);
+        const auto size = layout::Size(display.Landscape());
         const int left = (size.x - canvas.w) / 2, top = size.y - canvas.h;
         const bool inside = t.y >= top && t.x >= left && t.x < left + canvas.w;
         const int row = inside && t.y >= top + First ? (t.y - top - First) / RowHeight : -1;
@@ -164,9 +163,7 @@ Choice Menu(RFs &fs, Display &display) {
         if (act >= 0 && items[act].value) {
             settings.*items[act].value ^= true;
             settings.Save(fs);
-            display.Turn(settings.landscape);
             redraw = true;
-            continue; // with the new geometry
         } else if (act >= 0) {
             choice = act ? Choice::Library : Choice::Resume;
             break;
@@ -191,6 +188,13 @@ Choice Menu(RFs &fs, Display &display) {
     return choice;
 }
 
+static bool center(Display &display, const Sprite &page) {
+    const auto size = layout::Size(display.Landscape());
+    display.Begin();
+    display.Put(page, (size.x - page.w) / 2, (size.y - page.h) / 2);
+    return display.End();
+}
+
 bool Message(Display &display, const char *title, const char *text) {
     ui::Canvas canvas(layout::Width, 120);
     canvas.Centered(canvas.w / 2, 40, 22, ui::Ascii(title), ui::White, true);
@@ -202,16 +206,13 @@ bool Message(Display &display, const char *title, const char *text) {
     Sprite page;
     Input input;
     input.page = input.refresh = true;
-    display.Turn(false);
     display.ResetInput();
     bool open = true;
     while ((open = display.Poll(input)) && !input.touch.ended && !input.buttons && !input.menu) {
         if (input.focused && input.refresh) {
             input.refresh = false;
             display.Upload(page, canvas);
-            display.Begin();
-            display.Put(page, 0, (layout::Height - canvas.h) / 2);
-            if (!(open = display.End())) break;
+            if (!(open = center(display, page))) break;
         }
         User::After(30000);
     }
@@ -226,9 +227,7 @@ void Notice(Display &display, const char *text) {
     Input input;
     display.Poll(input);
     display.Upload(page, canvas);
-    display.Begin();
-    display.Put(page, 0, (layout::Height - canvas.h) / 2);
-    display.End();
+    center(display, page);
     display.Release(page);
 }
 } // namespace belle

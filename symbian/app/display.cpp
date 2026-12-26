@@ -119,6 +119,7 @@ bool Display::Resize() {
     height = size->height;
     RDebug::Printf("melonDS GLES2 %dx%d", width, height);
     glViewport(0, 0, width, height);
+    landscape = width > height;
     return true;
 }
 
@@ -147,10 +148,10 @@ void Display::ResetInput() {
     previous[0] = previous[1] = nullptr;
 }
 
-void Display::Turn(bool toLandscape) {
-    if (landscape == toLandscape) return;
-    landscape = toLandscape;
-    ResetInput();
+void Display::Follow() {
+    // A new shape of the window arrives as a change of the display
+    if (const auto status = window->SetAutomaticOrientation(true); !status.ok())
+        guard::Log("window does not turn: %.60s", std::string(status.message()).c_str());
 }
 
 bool Display::Poll(Input &input) {
@@ -186,7 +187,7 @@ bool Display::Poll(Input &input) {
         case Kind::kFocusGained:
             Capture(true);
             previous[0] = previous[1] = nullptr;
-            stale = input.focused = input.refresh = true;
+            stale = input.focused = input.refresh = input.returned = true;
             break;
         case Kind::kDisplayChanged:
             previous[0] = previous[1] = nullptr;
@@ -233,7 +234,7 @@ bool Display::Poll(Input &input) {
                 break;
             auto &f = fingers[e.pointer];
             const bool down = e.kind == Kind::kPointerDown;
-            const auto [x, y] = layout::FromWindow(e.x, e.y, width, height, landscape);
+            const auto [x, y] = layout::FromWindow(e.x, e.y, width, height);
             if (input.page) {
                 auto &t = input.touch;
                 if (down && first < 0 && x >= 0) {
@@ -313,13 +314,7 @@ void Display::Quad(float left, float top, float w, float h, float u0, float u1, 
     const auto size = layout::Size(landscape);
     const float x = left * 2 / size.x - 1, y = 1 - top * 2 / size.y;
     const float r = x + w * 2 / size.x, b = y - h * 2 / size.y;
-    float v[] = {x, y, u0, v0, r, y, u1, v0, x, b, u0, v1, r, b, u1, v1};
-    if ((width > height) != landscape)
-        for (int k = 0; k < 16; k += 4) {
-            const float tmp = v[k];
-            v[k] = landscape ? v[k + 1] : -v[k + 1];
-            v[k + 1] = landscape ? -tmp : tmp;
-        }
+    const float v[] = {x, y, u0, v0, r, y, u1, v0, x, b, u0, v1, r, b, u1, v1};
     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, v);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }

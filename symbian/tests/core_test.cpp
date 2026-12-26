@@ -59,15 +59,15 @@ void checkPortrait() {
     }
     require(OnPad(0, 0, true).x == 0 && OnPad(Height - 1, 0, true).x == PadSize(true).x - 1 &&
             OnPad(0, Height - 1, false).y == PadSize(false).y - 1, "corners of the pad");
-    // The same spot of the glass on both kinds of surface
+    // The picture has the shape of the window, of any size
     for (int y = 0; y < Height; ++y)
-        for (int x = 0; x < Width; ++x)
-            for (bool wide : {false, true}) {
-                const int sx = wide ? y : x, sy = wide ? Width - 1 - x : y;
-                const int w = wide ? Height : Width, h = wide ? Width : Height;
-                const Point p = FromWindow(sx, sy, w, h, false), l = FromWindow(sx, sy, w, h, true);
-                require(p.x == x && p.y == y && l.x == y && l.y == Width - 1 - x, "surface input");
-            }
+        for (int x = 0; x < Width; ++x) {
+            const Point p = FromWindow(x, y, Width, Height), l = FromWindow(y, x, Height, Width),
+                        half = FromWindow(x / 2, y / 2, Width / 2, Height / 2);
+            require(p.x == x && p.y == y && l.x == y && l.y == x, "surface input");
+            require(half.x == x / 2 * 2 && half.y == y / 2 * 2, "surface input of a smaller window");
+        }
+    require(FromWindow(-1, 0, Width, Height).x < 0 && FromWindow(0, Width, Height, Width).x < 0, "outside");
 }
 
 void checkBanner() {

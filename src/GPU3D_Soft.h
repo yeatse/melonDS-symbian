@@ -246,8 +246,8 @@ private:
                     // Exact quotient without the libgcc 64-bit divide.
                     const s64 n = y0 < y1 ? (s64)(y1-y0) * x : (s64)(y0-y1) * (xdiff - x);
                     s64 q, rem;
-                    if (belle::math_unit::Divide(n, xdiff, q, rem))
-                        return std::min(y0, y1) + s32(q);
+                    belle::math_unit::Divide(n, xdiff, q, rem);
+                    return std::min(y0, y1) + s32(q);
                 }
                 if (y0 < y1)
                     return y0 + (s64)(y1-y0) * x / xdiff;

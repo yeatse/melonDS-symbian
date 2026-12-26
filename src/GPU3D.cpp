@@ -25,6 +25,9 @@
 #include "GPU3D_Soft.h"
 #include "Platform.h"
 #include "GPU3D.h"
+#ifdef MELONDS_NDS_ONLY
+#include "../symbian/cpu/cache_lines.h"
+#endif
 #ifdef __SYMBIAN32__
 #include "../symbian/cpu/math_unit.h"
 #include "../symbian/cpu/jit_pages.h"
@@ -34,15 +37,16 @@ namespace melonDS
 {
 
 // ARM11 has no integer divider and a 64-bit quotient goes through a slow
-// libgcc loop. Geometry divides per vertex and per clipped edge. Most of
-// those quotients fit 32 bits: estimate with VFPv2, then correct with the
-// integer product and remainder, so the result is the truncated C quotient.
+// libgcc loop. Geometry divides per vertex and per clipped edge.
 [[gnu::always_inline]] static inline s64 Quotient(s64 num, s32 den)
 {
 #ifdef __SYMBIAN32__
-    s64 q, r;
-    if (__builtin_expect(den != 0, true) && belle::math_unit::Divide(num, den, q, r))
+    if (__builtin_expect(den != 0, true))
+    {
+        s64 q, r;
+        belle::math_unit::Divide(num, den, q, r);
         return q;
+    }
 #endif
     return num / den;
 }
@@ -1345,8 +1349,7 @@ static __attribute__((noinline)) u32 Clip(ClipSpace& space, const Vertex* const*
     return count;
 }
 
-// A line of the cache that is written in one go need not be read first. In
-// pieces it takes the phone 280 ns instead of 35.
+// Writes a line of the cache in one go, see OpenLines.
 static inline void StoreLine(GeoPolygon* out, const GeoPolygon& in) noexcept
 {
 #if defined(__arm__) && !defined(__thumb__)
@@ -1369,8 +1372,9 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
 
     if ((beyond & (1<<4)) && !(CurPolygonAttr & (1<<12))) return; // crosses the far plane
 
-    // culling
-    bool facingview;
+    // Culling. The GPU does not need the side of a polygon that shows both.
+    bool facingview = true;
+    if ((~CurPolygonAttr & 0xC0) || !KeepMeshes)
     {
         // The sign is only uncertain for polygons that are seen from the
         // edge. Equal vertices still give exactly zero.
@@ -1437,10 +1441,12 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
     }
 
     // Bounds of the polygon. The upper half of a point is its Y coordinate,
-    // so the bottom one is the greatest. The vertices that a strip shares are
-    // those of the last few polygons, within reach of an s8.
+    // so the top one is the least and the bottom one the greatest. The
+    // vertices that a strip shares are those of the last few polygons, within
+    // reach of an s8.
     u32 first = 0, spread = 0, top = 192 << 16 | 256, bottom = 0, least = 0xFFFFFFFF, most = 0;
     s32 depth = 0;
+    const bool foggy = CurPolygonAttr & 0x8000;
     for (u32 i = 0; i < nverts; i++)
     {
         u32 point;
@@ -1454,16 +1460,17 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
         else
         {
             poly.Offset[i] = out - &CurVertexRAM[NumVertices];
+            belle::OpenLines(out, out + 1);
             point = FinishVertex(out++, final[i], &CurScreen);
         }
         const u32 w = v->W;
         if (i) spread |= point ^ first;
         else first = point;
-        if (point >> 16 < top >> 16) top = point;
+        if (point < top) top = point;
         if (point > bottom) bottom = point;
         if (w < least) least = w;
         if (w > most) most = w;
-        if (v->Z > depth) depth = v->Z;
+        if (foggy && v->Z > depth) depth = v->Z;
     }
     const u32 ytop = top >> 16, ybot = bottom >> 16;
 
@@ -1476,7 +1483,8 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
     // build the actual polygon
     const u32 texfmt = (TexParam >> 26) & 0x7, polyalpha = (CurPolygonAttr >> 16) & 0x1F;
     u32 flags = (wbuffer ? GeoPolygon::WBuffer : 0) | (facingview ? GeoPolygon::FacingView : 0);
-    if ((texfmt == 1 || texfmt == 6) || (polyalpha > 0 && polyalpha < 31)) flags |= GeoPolygon::Translucent;
+    if (polyalpha > 0 && polyalpha < 31) flags |= GeoPolygon::Translucent;
+    else if (texfmt == 1 || texfmt == 6) flags |= GeoPolygon::Translucent | GeoPolygon::SolidTexels;
     else NumOpaquePolygons++;
     if ((CurPolygonAttr & 0x30) == 0x30)
         flags |= (CurPolygonAttr & 0x3F000000) ? GeoPolygon::Shadow : GeoPolygon::ShadowMask;
@@ -1486,12 +1494,14 @@ void GPU3D::SubmitPolygon(Vertex* const* source, u32 beyond) noexcept
         Summary.NearW = std::min(Summary.NearW, least);
         depth = most;
     }
-    if (CurPolygonAttr & 0x8000) Summary.FoggyDepth = std::max(Summary.FoggyDepth, depth);
+    if (foggy) Summary.FoggyDepth = std::max(Summary.FoggyDepth, depth);
     Summary.Kinds |= flags;
     Summary.Modes |= 1 << (CurPolygonAttr >> 4 & 3);
 
     const u32 key = ybot << 8 | ytop | (flags & GeoPolygon::Translucent ? 0x10000 : 0);
-    PolygonKeys[(CurRAMBank ? 2048 : 0) + NumPolygons] = key << 11 | NumPolygons;
+    u32* const place = &PolygonKeys[(CurRAMBank ? 2048 : 0) + NumPolygons];
+    belle::OpenLines(place, place + 1);
+    *place = key << 11 | NumPolygons;
     poly.Attr = CurPolygonAttr;
     poly.TexParam = TexParam;
     poly.TexPalette = TexPalette;
@@ -3226,7 +3236,9 @@ void GPU3D::ExecuteCommand() noexcept
                         for (int i = 0; i < 128; i += 4)
                         {
                             u32 val = ExecParams[i >> 2];
+#ifdef MELONDS_NDS_ONLY
                             Lights.Normal = ~0u;
+#endif
                             ShininessTable[i + 0] = val & 0xFF;
                             ShininessTable[i + 1] = (val >> 8) & 0xFF;
                             ShininessTable[i + 2] = (val >> 16) & 0xFF;
@@ -3597,7 +3609,7 @@ bool GPU3D::CanKeep(DisplayList& list) noexcept
             LightsDirty = true;
         }
         if (LightsDirty) PrepareLights();
-        if (Lights.Count > 1 || Lights.Shiny) return false;
+        if (Lights.Count > GeoState::MaxLights || Lights.Shiny) return false;
     }
     return true;
 }
@@ -3654,10 +3666,10 @@ bool GPU3D::NoteBox(const DisplayList& list, u32 part, GeoState& state, u32& nea
     {
         if (LightVectorsDirty) PrepareLightVectors();
         memcpy(state.Base, Lights.Base, sizeof(state.Base));
-        if (Lights.Count)
+        for (u32 i = 0; i < Lights.Count; i++)
         {
-            memcpy(state.Diffuse, Lights.On[0].Diffuse, sizeof(state.Diffuse));
-            memcpy(state.Vector, Lights.On[0].Vector, sizeof(state.Vector));
+            memcpy(state.Diffuse[i], Lights.On[i].Diffuse, sizeof(state.Diffuse[i]));
+            memcpy(state.Vector[i], Lights.On[i].Vector, sizeof(state.Vector[i]));
         }
     }
     else if (list.Mesh->Kinds & 1 << GeoMesh::Inherited)
@@ -4126,9 +4138,10 @@ void GPU3D::SelectBank() noexcept
 // the translucent ones.
 void GPU3D::SortPolygons() noexcept
 {
-    static u32 parts[2][2048];
+    alignas(32) static u32 parts[2][2048];
     const u32* const keys = &PolygonKeys[CurRAMBank ? 2048 : 0];
     u32 io = 0, it = NumOpaquePolygons;
+    belle::OpenLines(parts[0], parts[0] + NumPolygons);
     for (u32 i = 0; i < NumPolygons; i++)
         parts[0][keys[i] >> 27 ? it++ : io++] = keys[i];
     const auto sort = [](u32 begin, u32 end) {
@@ -4153,6 +4166,7 @@ void GPU3D::SortPolygons() noexcept
             count[0][key >> 11 & 255]++;
             count[1][key >> 19 & 255]++;
         }
+        belle::OpenLines(parts[1] + begin, parts[1] + end);
         u32 a = begin, b = begin;
         for (u32 i = 0; i < 256; i++)
         {
@@ -4337,7 +4351,7 @@ void GPU3D::DoSavestateGeometry(Savestate* file) noexcept
         for (u32 j = 0; j < count; j++) poly.Offset[j] = index[j] - bank - least;
         // Polygons of earlier frames count as well, which does no harm.
         GeoSummary& sum = sums[i / 2048];
-        sum.Kinds |= poly.Flags;
+        sum.Kinds |= poly.Flags | GeoPolygon::SolidTexels; // not known, so look at them
         sum.Modes |= 1 << (poly.Attr >> 4 & 3);
         if (full.WBuffer && !degenerate) sum.NearW = std::min(sum.NearW, near);
         if (poly.Attr & 0x8000) sum.FoggyDepth = std::max(sum.FoggyDepth, full.WBuffer ? (s32)most : depth);
@@ -4407,6 +4421,7 @@ void GPU3D::VBlank() noexcept
                 RenderVertices = CurVertexRAM;
                 RenderPolygons = CurPolygonRAM;
                 RenderSummary = Summary;
+                RenderSummary.Opaque = NumOpaquePolygons;
                 RenderFrame = CurFrame;
 #endif
                 RenderNumPolygons = NumPolygons;
@@ -4594,10 +4609,17 @@ u16 GPU3D::Read16(u32 addr) noexcept
                    (fifolevel == 0  ? (1<<10) : 0);
         }
 
+#ifdef MELONDS_NDS_ONLY
     case 0x04000604:
         return NumPolygons + MeshPolygons;
     case 0x04000606:
         return NumVertices + MeshPoints;
+#else
+    case 0x04000604:
+        return NumPolygons;
+    case 0x04000606:
+        return NumVertices;
+#endif
 
     case 0x04000630: return VecTestResult[0];
     case 0x04000632: return VecTestResult[1];
@@ -4633,7 +4655,11 @@ u32 GPU3D::Read32(u32 addr) noexcept
         }
 
     case 0x04000604:
+#ifdef MELONDS_NDS_ONLY
         return (NumPolygons + MeshPolygons) | (NumVertices + MeshPoints) << 16;
+#else
+        return NumPolygons | (NumVertices << 16);
+#endif
 
     case 0x04000620: return PosTestResult[0];
     case 0x04000624: return PosTestResult[1];

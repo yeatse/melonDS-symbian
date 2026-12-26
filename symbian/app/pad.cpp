@@ -22,17 +22,19 @@ struct Plan {
     Key keys[8];
 };
 constexpr Plan plans[2] = {
-    {76, 293, 73, 25, 180, 238,
-     {{329, 293, 57, 57, A, u"A", 0}, {284, 338, 57, 57, B, u"B", 0},
-      {284, 248, 57, 57, X, u"X", 0}, {239, 293, 57, 57, Y, u"Y", 0},
-      {17, 132, 30, 164, L, u"L", 0}, {343, 132, 30, 164, R, u"R", 0},
-      {180, 322, 56, 28, Select, u"SELECT", 11}, {180, 354, 56, 28, Start, u"START", 11}}},
+    // The rows below the screens limit the height, so A, B, X and Y lie wider
+    // than high. SELECT and START take the corners between them and the cross.
+    {77, 293, 75, 27, 171, 238,
+     {{328, 293, 60, 60, A, u"A", 0}, {269, 339, 60, 60, B, u"B", 0},
+      {269, 247, 60, 60, X, u"X", 0}, {210, 293, 60, 60, Y, u"Y", 0},
+      {17, 112, 32, 200, L, u"L", 0}, {343, 112, 32, 200, R, u"R", 0},
+      {139, 353, 54, 28, Select, u"SELECT", 11}, {200, 353, 54, 28, Start, u"START", 11}}},
     // Landscape: left panel, then right panel
-    {84, 216, 62, 21, 36, 18,
-     {{308, 226, 52, 52, A, u"A", 0}, {268, 266, 52, 52, B, u"B", 0},
-      {268, 186, 52, 52, X, u"X", 0}, {228, 226, 52, 52, Y, u"Y", 0},
-      {52, 126, 80, 34, L, u"L", 0}, {300, 126, 80, 34, R, u"R", 0},
-      {40, 338, 62, 28, Select, u"SELECT", 12}, {312, 338, 62, 28, Start, u"START", 12}}}};
+    {84, 234, 78, 28, 36, 18,
+     {{318, 234, 60, 60, A, u"A", 0}, {266, 286, 60, 60, B, u"B", 0},
+      {266, 182, 60, 60, X, u"X", 0}, {214, 234, 60, 60, Y, u"Y", 0},
+      {52, 125, 88, 38, L, u"L", 0}, {300, 125, 88, 38, R, u"R", 0},
+      {40, 338, 66, 30, Select, u"SELECT", 12}, {312, 338, 66, 30, Start, u"START", 12}}}};
 const Plan *plan = plans;
 Canvas idle{0, 0}, held{0, 0}, shown{0, 0};
 std::vector<ui::Color> packed;
@@ -208,6 +210,9 @@ bool Owns(int x, int y) {
 }
 
 bool OnCross(int x, int y) {
+    // Keys may lie in the corners of the cross
+    for (const auto &k : plan->keys)
+        if (std::abs(x - k.x) <= k.w / 2 + 3 && std::abs(y - k.y) <= k.h / 2 + 3) return false;
     const int reach = plan->arm + 8;
     return std::abs(x - plan->crossX) <= reach && std::abs(y - plan->crossY) <= reach;
 }
@@ -221,8 +226,8 @@ unsigned Directions(int x, int y) {
 }
 
 unsigned Hit(int x, int y) {
-    // The nearest key, also if the finger is a little beside it. The gap between
-    // two of A, B, X and Y presses both: many games want one held for running
+    // The nearest key, also if the finger is a little beside it. The middle of
+    // the gap between two of A, B, X and Y presses both: many games want one held for running
     // while the same thumb taps the other.
     float first = 16, second = first;
     unsigned nearest = 0, next = 0;
@@ -239,7 +244,7 @@ unsigned Hit(int x, int y) {
         }
     }
     constexpr unsigned face = A | B | X | Y;
-    if ((nearest & face) && (next & face) && first > -1 && second < 7) return nearest | next;
+    if ((nearest & face) && (next & face) && second < 11) return nearest | next;
     return nearest;
 }
 } // namespace belle::pad

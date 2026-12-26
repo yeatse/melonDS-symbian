@@ -110,13 +110,13 @@ struct Image {
     }
 };
 
-constexpr int HeaderHeight = 84, RowHeight = 80, Icon = 64, Margin = 20;
+constexpr int RowHeight = 80, Icon = 64, Margin = 20, TextLeft = Margin + Icon;
 
 struct Game {
     TFileName path;
     Metadata meta;
     TInt64 played = 0; // the last time its save was written
-    Sprite row;
+    Sprite picture, text; // the two parts of its row
     bool cover = false; // looked for a picture beside the file
 };
 
@@ -139,7 +139,7 @@ void picture(ui::Canvas &c, int left, int top, const Image &image) {
         }
 }
 
-void paint(ui::Canvas &c, const Game &game, const Image *cover) {
+void paintPicture(ui::Canvas &c, const Game &game, const Image *cover) {
     c.Clear();
     const int top = (RowHeight - Icon) / 2;
     if (cover)
@@ -163,6 +163,10 @@ void paint(ui::Canvas &c, const Game &game, const Image *cover) {
                 c.Blend(Margin + x, top + y, ui::Black,
                         unsigned(std::clamp(std::sqrt(dx * dx + dy * dy) - 11.5f, 0.f, 1.f) * 256));
         }
+}
+
+void paintText(ui::Canvas &c, const Game &game) {
+    c.Clear();
     // A banner has one or two lines of title and then the publisher. The
     // second line says more than the publisher does.
     constexpr auto slash = paths::FolderLength;
@@ -181,7 +185,7 @@ void paint(ui::Canvas &c, const Game &game, const Image *cover) {
         title = file;
         detail.clear();
     }
-    const int x = Margin + Icon + 16, width = layout::Width - Margin - x;
+    const int x = 16, width = c.w - Margin - x;
     c.Text(x, detail.empty() ? 47 : 38, 20, title, ui::White, width);
     c.Text(x, 60, 15, detail, ui::Quiet, width);
 }
@@ -190,14 +194,12 @@ struct List {
     Display &display;
     std::vector<std::unique_ptr<Game>> games;
     Sprite header, empty, bar;
-    ui::Canvas canvas{layout::Width, RowHeight};
+    ui::Canvas picture{TextLeft, RowHeight}, text{1, RowHeight};
+    layout::Point size{};
+    int top = 0; // height of the header
 
     explicit List(Display &d) : display(d) {
-        ui::Canvas c(layout::Width, HeaderHeight);
-        c.Text(Margin, 54, 30, u"Games", ui::White, 4096, true);
-        c.Line(326, 38, 340, 52, 2, ui::Quiet);
-        c.Line(340, 38, 326, 52, 2, ui::Quiet);
-        display.Upload(header, c);
+        Fit();
         ui::Canvas mark(3, RowHeight - 32);
         mark.Clear(ui::White);
         display.Upload(bar, mark);
@@ -207,8 +209,26 @@ struct List {
         for (Sprite *s : {&header, &empty, &bar}) display.Release(*s);
     }
     void Clear() {
-        for (auto &g : games) display.Release(g->row);
+        for (auto &g : games) {
+            display.Release(g->picture);
+            display.Release(g->text);
+        }
         games.clear();
+    }
+    // Takes the shape of the window. Only the pictures stay.
+    void Fit() {
+        const auto now = layout::Size(display.Landscape());
+        if (now.x == size.x) return;
+        size = now;
+        top = display.Landscape() ? 64 : 84;
+        text = ui::Canvas(size.x - TextLeft, RowHeight);
+        for (auto &g : games) display.Release(g->text);
+        ui::Canvas c(size.x, top);
+        const int right = size.x - Margin, y = top / 2 + 3;
+        c.Text(Margin, top / 2 + 12, 30, u"Games", ui::White, 4096, true);
+        c.Line(right - 14, y - 7, right, y + 7, 2, ui::Quiet);
+        c.Line(right, y - 7, right - 14, y + 7, 2, ui::Quiet);
+        display.Upload(header, c);
     }
     void Scan(RFs &fs) {
         Clear();
@@ -258,11 +278,11 @@ struct List {
         }
     }
     int Limit() const {
-        return std::max(0, HeaderHeight + int(games.size()) * RowHeight + 12 - layout::Height);
+        return std::max(0, top + int(games.size()) * RowHeight + 12 - size.y);
     }
     bool Visible(int i, float scroll) const {
-        const float y = HeaderHeight + i * RowHeight - scroll;
-        return y > HeaderHeight - RowHeight && y < layout::Height;
+        const float y = top + i * RowHeight - scroll;
+        return y > top - RowHeight && y < size.y;
     }
     // Pictures may take a while to decode, so one at a time and not while
     // the list moves
@@ -273,28 +293,36 @@ struct List {
             g.cover = true;
             Image image;
             if (!image.Cover(fs, g.path)) continue;
-            paint(canvas, g, &image);
-            display.Upload(g.row, canvas);
+            paintPicture(picture, g, &image);
+            display.Upload(g.picture, picture);
             return true;
         }
         return false;
     }
     // others: brightness of everything but the row that is pressed
     bool Draw(float scroll, int pressed, int focus, float others, float row) {
-        for (int i = 0; i < int(games.size()); ++i)
-            if (!games[i]->row.id && Visible(i, scroll)) {
-                paint(canvas, *games[i], nullptr);
-                display.Upload(games[i]->row, canvas);
+        for (int i = 0; i < int(games.size()); ++i) {
+            if (!Visible(i, scroll)) continue;
+            Game &g = *games[i];
+            if (!g.picture.id) {
+                paintPicture(picture, g, nullptr);
+                display.Upload(g.picture, picture);
             }
+            if (!g.text.id) {
+                paintText(text, g);
+                display.Upload(g.text, text);
+            }
+        }
         display.Begin();
         for (int i = 0; i < int(games.size()); ++i) {
             if (!Visible(i, scroll)) continue;
-            const float y = HeaderHeight + i * RowHeight - std::round(scroll);
-            display.Put(games[i]->row, 0, y, i == pressed ? row : others);
+            const float y = top + i * RowHeight - std::round(scroll), gain = i == pressed ? row : others;
+            display.Put(games[i]->picture, 0, y, gain);
+            display.Put(games[i]->text, TextLeft, y, gain);
             if (i == focus) display.Put(bar, 0, y + 16, others);
         }
         display.Put(header, 0, 0, others);
-        if (games.empty()) display.Put(empty, 0, 270);
+        if (games.empty()) display.Put(empty, (size.x - empty.w) / 2, (size.y - empty.h) / 2);
         return display.End();
     }
 };
@@ -304,9 +332,8 @@ TInt Library(RFs &fs, Display &display, TFileName &chosen) {
     List list(display);
     Input input;
     input.page = true;
-    display.Turn(false);
     display.ResetInput();
-    input.refresh = true; // the first look at the folder
+    input.returned = true; // the first look at the folder
     float scroll = 0, speed = 0, from = 0;
     int pressed = -1, focus = -1, startY = 0, lastY = 0;
     bool redraw = true, dragging = false, closing = false;
@@ -317,10 +344,16 @@ TInt Library(RFs &fs, Display &display, TFileName &chosen) {
             User::After(80000);
             continue;
         }
-        if (input.refresh) { // back from the file manager, perhaps
-            input.refresh = false;
+        if (input.returned) { // from the file manager, perhaps
+            input.returned = false;
+            input.refresh = true;
             list.Scan(fs);
-            pressed = focus = -1;
+            focus = -1;
+        }
+        if (input.refresh) { // or the window turned
+            input.refresh = false;
+            list.Fit();
+            pressed = -1;
             speed = 0;
             redraw = true;
         }
@@ -330,10 +363,10 @@ TInt Library(RFs &fs, Display &display, TFileName &chosen) {
         int start = -1;
         const auto &t = input.touch;
         if (t.began) {
-            closing = t.x >= 300 && t.y < HeaderHeight;
-            const int row = int((t.y - HeaderHeight + scroll) / RowHeight);
+            closing = t.x >= list.size.x - 60 && t.y < list.top;
+            const int row = int((t.y - list.top + scroll) / RowHeight);
             // A touch on a moving list only stops it
-            pressed = t.y >= HeaderHeight && row < count && std::fabs(speed) < 2 ? row : -1;
+            pressed = t.y >= list.top && row < count && std::fabs(speed) < 2 ? row : -1;
             startY = lastY = t.y;
             from = scroll;
             speed = 0;
@@ -372,7 +405,7 @@ TInt Library(RFs &fs, Display &display, TFileName &chosen) {
         if (count && (keys & (pad::Up | pad::Down))) {
             focus = focus < 0 ? 0 : (focus + (keys & pad::Down ? 1 : count - 1)) % count;
             const float y = focus * RowHeight;
-            scroll = std::clamp(scroll, y + HeaderHeight + RowHeight - layout::Height, y);
+            scroll = std::clamp(scroll, y + list.top + RowHeight - list.size.y, y);
             redraw = true;
         }
         if ((keys & (pad::A | pad::Start)) && count) start = std::max(0, focus);

@@ -24,7 +24,9 @@ struct Input {
         bool down = false, began = false, ended = false;
     } touch;
     bool page = false; // fingers go to touch instead of the DS
-    bool focused = true, refresh = false;
+    bool focused = true;
+    bool returned = false; // to the front
+    bool refresh = false;  // the page is no longer in the window, or that turned
 };
 
 // One texture of the library or the menu
@@ -42,7 +44,10 @@ class Display {
     void Capture(bool on);
     bool Draw(void *top, void *bottom, const Input &input, int fps);
     void ResetInput();
-    void Turn(bool toLandscape);
+    // Lets the system turn the window with the phone. The picture always has
+    // the shape of the window.
+    void Follow();
+    bool Landscape() const { return landscape; }
     bool swapped = false; // the lower screen is the large one, in landscape
 
     // Pages are drawn from sprites between Begin and End. Everything is

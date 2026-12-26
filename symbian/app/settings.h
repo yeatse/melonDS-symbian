@@ -8,7 +8,6 @@ namespace belle {
 struct Settings {
     int volume = 2; // of 10
     bool rate = false; // show the frame rate
-    bool landscape = false;
     std::vector<unsigned> swapped; // codes of games with a large lower screen
     void Load(RFs &fs);
     void Save(RFs &fs) const;

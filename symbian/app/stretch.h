@@ -68,6 +68,20 @@ struct Stretch {
         for (unsigned i = 0; i < count; ++i) {
             if (hop <= 0)
                 Decide(ring, head);
+            if (fade <= 0 && speed == 1 && gain == 1 && loud == 1) {
+                // Nothing but a change of the sample rate, up to the next hop
+                for (;; ++i) {
+                    put(At(ring, pos, 0), At(ring, pos, 1));
+                    fraction += ratio;
+                    const int step = fraction >> 14;
+                    fraction &= 16383;
+                    pos += step;
+                    hop -= step;
+                    if (hop <= 0 || i + 1 == count)
+                        break;
+                }
+                continue;
+            }
             int value[2];
             for (int side = 0; side < 2; ++side) {
                 value[side] = At(ring, pos, side);
@@ -85,6 +99,7 @@ struct Stretch {
             fade -= step;
             drift += float(step) * (1 - speed);
         }
+        gain = loud; // the steps may miss it by a rounding error
     }
 
 private:

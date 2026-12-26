@@ -212,7 +212,6 @@ TInt run(RFs &fs, Display &display, const TDesC &path, bool &again) {
     Audio audio;
     Input input;
     display.swapped = !replay && settings.Swapped(gameCode);
-    display.Turn(!replay && settings.landscape);
     mic::Allow(false);
     mic::Want(false);
     bool microphone = false, wanted = false;
@@ -399,8 +398,10 @@ int main() {
 #endif
     TEntry trace;
     const bool regression = fs.Entry(belle::paths::Private(belle::ReplayName), trace) == KErrNone;
-    if (!regression)
+    if (!regression) {
         belle::settings.Load(fs);
+        display.Follow();
+    }
     belle::volume::Set(belle::settings.volume);
     TFileName chosen(belle::paths::Data(_L("game.nds")));
     for (;;) {

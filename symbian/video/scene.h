@@ -7,6 +7,7 @@
 #include "meshes.h"
 #include "gpu_stats.h"
 #include "../app/profile.h"
+#include "../cpu/cache_lines.h"
 #include <GLES2/gl2.h>
 #include <algorithm>
 #include <cstdio>
@@ -212,14 +213,20 @@ struct Scene {
     unsigned turn = 0;
     u32 rampData[2][64]{};
     std::unique_ptr<Point[]> points;
-    // In the order of the polygons, then as they are drawn
+    // Solid polygons in their order, then all as they are drawn. "into" gets
+    // the next ones.
     std::unique_ptr<u16[]> loose, indices;
+    u16 *into = nullptr;
     Batch batches[MaxPolygons], runs[MaxPolygons];
     Tile tiles[256]{};
     // By the place in the order: a translucent polygon that must not cover the
     // others of its group twice, counted from one
     u8 once[MaxPolygons]{};
     u32 pointCount = 0, looseCount = 0, indexCount = 0, stamp = 0;
+    // The polygons of a strip share vertices. One more than the point of each
+    // vertex of the DS. Those from "fresh" on have the state in "look".
+    u16 placed[6144]{};
+    u32 look[5]{}, fresh = 0;
     float near = 0; // for the W buffer, else zero
 
     explicit Scene(Atlas &a) : atlas(a) {}
@@ -247,8 +254,9 @@ struct Scene {
         if (!Programs())
             return false;
         points.reset(new (std::nothrow) Point[MaxPoints]);
-        loose.reset(new (std::nothrow) u16[MaxIndices]);
-        indices.reset(new (std::nothrow) u16[2 * MaxIndices]);
+        // With room for the rest of a line of the cache
+        loose.reset(new (std::nothrow) u16[MaxIndices + 16]);
+        indices.reset(new (std::nothrow) u16[2 * MaxIndices + 16]);
         if (!points || !loose || !indices)
             return false;
         auto image = [](GLuint &id, int w, int h, const void *data) {
@@ -344,7 +352,7 @@ struct Scene {
         points[pointCount++] = c;
         points[pointCount++] = d;
         for (u32 i : {0, 1, 2, 0, 2, 3})
-            loose[looseCount++] = at + i;
+            into[looseCount++] = at + i;
     }
     struct Box {
         int left, right, top, bottom;
@@ -394,7 +402,7 @@ struct Scene {
     // The DS does not blend a translucent polygon over another one with the
     // same ID. Without a stencil buffer the depth has to keep them apart, which
     // works as long as nothing behind the group follows.
-    void Group(const GPU3D &g, u32 count) {
+    void Group(const GPU3D &g, u32 opaque, u32 count) {
         const auto blended = [&](u32 i) -> const GeoPolygon * {
             const auto &p = g.RenderPolygons[g.RenderOrder[i]];
             return !(p.Flags & (GeoPolygon::Degenerate | GeoPolygon::Shadow | GeoPolygon::ShadowMask)) &&
@@ -404,7 +412,7 @@ struct Scene {
         };
         constexpr u32 Neighbors = 4, Groups = 8;
         memset(once, 0, count);
-        for (u32 i = 0, groups = 0; i < count && groups < Groups;) {
+        for (u32 i = opaque, groups = 0; i < count && groups < Groups;) {
             const GeoPolygon *first = blended(i);
             const auto joins = [&](u32 at) {
                 const GeoPolygon *p = at < count ? blended(at) : nullptr;
@@ -448,9 +456,24 @@ struct Scene {
                   info = (p.Attr >> 24 & 63) | (p.Attr >> 15 & 1) << 8 | ref << 16 | u32((p.Attr & 0x30) == 0x10) << 24;
         const bool lines = !alpha || p.Type || n < 3;
         Point own[10], *out = lines ? own : &points[pointCount];
-        vertices += p.Base;
-        for (u32 j = 0; j < n; ++j, ++out) {
-            const GeoVertex &v = vertices[p.Offset[j]];
+        u32 back;
+        memcpy(&back, &behind, 4);
+        if (look[0] != place || look[1] != info || look[2] != wrap || look[3] != opacity || look[4] != back) {
+            look[0] = place, look[1] = info, look[2] = wrap, look[3] = opacity, look[4] = back;
+            fresh = pointCount;
+        }
+        u32 at[10];
+        for (u32 j = 0; j < n; ++j) {
+            const u32 from = p.Base + p.Offset[j];
+            if (!lines) {
+                if (placed[from] > fresh) {
+                    at[j] = placed[from] - 1;
+                    continue;
+                }
+                at[j] = out - points.get();
+                placed[from] = at[j] + 1;
+            }
+            const GeoVertex &v = vertices[from];
             u32 color;
             memcpy(&color, v.Color, 4);
             memcpy(&out->x, &v.X, 4);
@@ -461,17 +484,18 @@ struct Scene {
             out->place = place;
             out->info = info;
             out->wrap = wrap;
+            ++out;
         }
         if (!lines) {
-            const u32 first = pointCount;
-            u16 *to = &loose[looseCount];
+            u16 *to = &into[looseCount];
+            OpenLines(to, to + 3 * (n - 2));
             for (u32 j = 2; j < n; ++j) {
-                *to++ = first;
-                *to++ = first + j - 1;
-                *to++ = first + j;
+                *to++ = at[0];
+                *to++ = at[j - 1];
+                *to++ = at[j];
             }
             looseCount += 3 * (n - 2);
-            pointCount += n;
+            pointCount = out - points.get();
         } else if (alpha || n < 3) {
             // All corners on one line. Draw it once, it may be translucent.
             auto before = [](const Point &a, const Point &b) { return a.y < b.y || (a.y == b.y && a.x < b.x); };
@@ -535,6 +559,12 @@ struct Scene {
         ++stamp;
         atlas.frame = stamp;
         pointCount = looseCount = indexCount = 0;
+        fresh = 0;
+        if (count) {
+            const auto &last = g.RenderPolygons[count - 1];
+            memset(placed, 0, std::min<u32>(last.Base + last.NumVertices, 6144) * sizeof(*placed));
+        }
+        into = loose.get();
         u32 lastParam = ~0u, lastPalette = 0;
         const Tile *tile = nullptr;
         const auto keep = [&](u32 param, u32 palette) -> const Tile & {
@@ -561,8 +591,10 @@ struct Scene {
         };
         // Solid polygons, and the solid texels of translucent textures. They
         // may change places, so gather those with the same state.
+        // Translucent ones come last. Do not even look at them if none has any.
         u32 total = 0, runCount = 0;
-        for (u32 i = 0; i < count; ++i) {
+        const u32 opaque = std::min(all.Opaque, count);
+        for (u32 i = 0; i < (all.Kinds & GeoPolygon::SolidTexels ? count : opaque); ++i) {
             const auto &p = g.RenderPolygons[g.RenderOrder[i]];
             if (p.Flags & (GeoPolygon::Degenerate | GeoPolygon::Shadow | GeoPolygon::ShadowMask))
                 continue;
@@ -609,9 +641,10 @@ struct Scene {
             }
         looseCount = 0;
         const u32 base = indexCount;
+        into = &indices[base];
         if (all.Kinds & (GeoPolygon::Translucent | GeoPolygon::Shadow | GeoPolygon::ShadowMask)) {
-            Group(g, count);
-            for (u32 i = 0; i < count; ++i) {
+            Group(g, opaque, count);
+            for (u32 i = all.Kinds & (GeoPolygon::Shadow | GeoPolygon::ShadowMask) ? 0 : opaque; i < count; ++i) {
                 const auto &p = g.RenderPolygons[g.RenderOrder[i]];
                 if ((p.Flags & GeoPolygon::Degenerate) || !(p.Attr & 0x1f0000) ||
                     !(p.Flags & (GeoPolygon::Translucent | GeoPolygon::Shadow | GeoPolygon::ShadowMask)))
@@ -636,7 +669,6 @@ struct Scene {
                 b->count = base + looseCount - b->first;
             }
         }
-        memcpy(&indices[base], loose.get(), looseCount * sizeof(u16));
         indexCount = base + looseCount;
         if (atlas.full)
             return false;

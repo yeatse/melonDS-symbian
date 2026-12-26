@@ -105,7 +105,8 @@ struct GeoVertex
 
 struct GeoPolygon
 {
-    enum : u8 { WBuffer = 1, Degenerate = 2, FacingView = 4, Translucent = 8, ShadowMask = 16, Shadow = 32 };
+    enum : u8 { WBuffer = 1, Degenerate = 2, FacingView = 4, Translucent = 8, ShadowMask = 16, Shadow = 32,
+                SolidTexels = 64 }; // translucent only by its texture
 
     u32 Attr, TexParam, TexPalette, SortKey;
     u8 NumVertices, Type, Flags, Unused;
@@ -121,6 +122,7 @@ struct GeoSummary
     u32 Modes = 0;             // a bit for each value of the polygon mode
     u32 NearW = 0xFFFFFFFF;    // least W of the W-buffered ones
     s32 FoggyDepth = -1;       // greatest depth of those with fog
+    u32 Opaque = 0;            // this many at least come first in the order
 };
 
 // A display list that comes again without a change. The renderer keeps its
@@ -161,7 +163,8 @@ struct GeoMesh
 struct GeoState
 {
     s32 Rows[4][4]; // like GPU3D::ClipRows
-    s32 Base[3], Diffuse[3], Vector[3];
+    static constexpr u32 MaxLights = 2;
+    s32 Base[3], Diffuse[MaxLights][3], Vector[MaxLights][3];
     s32 X, Y, Width, Height;
 };
 struct GeoInstance

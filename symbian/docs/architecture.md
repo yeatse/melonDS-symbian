@@ -100,7 +100,7 @@ of a figure. The shader puts vertices on whole pixels like the DS, or gaps
 show between the parts of a figure.
 
 The geometry engine still takes what a mesh cannot do: lists that change,
-translucent polygons and shadows, specular light or more than one light,
+translucent polygons and shadows, specular light or more than two lights,
 texture coordinates from normals or positions, and lists that cross the far
 plane. It takes whole ranges of commands (`GPU3D::Feed`) and transforms
 vertices with hand-written assembly. A change of the geometry engine usually

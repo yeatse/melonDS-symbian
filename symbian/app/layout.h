@@ -43,14 +43,10 @@ constexpr Point OnPad(int x, int y, bool landscape) {
     }
     return x < Strip ? Point{x, y} : x >= Height - Strip ? Point{x - Height + Strip * 2, y} : Point{-1, -1};
 }
-// The surface is portrait, except that some Belle configurations keep a
-// landscape one after rotation. Both have the top of the phone at the same
-// place, so at most one quarter-turn is needed.
-constexpr Point FromWindow(int x, int y, int w, int h, bool landscape) {
+// The picture has the shape of the window.
+constexpr Point FromWindow(int x, int y, int w, int h) {
     if (unsigned(x) >= unsigned(w) || unsigned(y) >= unsigned(h) || w <= 0 || h <= 0) return {-1, -1};
-    const Point size = Size(landscape);
-    if ((w > h) == landscape) return {x * size.x / w, y * size.y / h};
-    if (landscape) return {y * size.x / h, (w - 1 - x) * size.y / w};
-    return {(h - 1 - y) * size.x / h, x * size.y / w};
+    const Point size = Size(w > h);
+    return {x * size.x / w, y * size.y / h};
 }
 } // namespace belle::layout

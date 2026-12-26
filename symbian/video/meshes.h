@@ -14,10 +14,13 @@ namespace belle::raster {
 using namespace melonDS;
 
 // spot: position and first uniform, shape: normal and the first uniform of the
-// place whose light adds to the color, or -1. Each place takes seven uniforms: the rows of the matrix, the
-// direction of the light in the space of the normals, its product with the
-// material and what is there without it. Like the DS, put the vertices on whole
-// pixels, or gaps show between the parts of a figure.
+// place whose light adds to the color, or -1. Each place takes seven uniforms: the
+// rows of the matrix, the direction of the first light in the space of the
+// normals, the products of the lights with the material, and what is there
+// without them. The direction of the second light is in the fourth components.
+// Both products are whole numbers below 1024 and share a component, as there is
+// no room for more uniforms. Like the DS, put the vertices on whole pixels, or
+// gaps show between the parts of a figure.
 constexpr char meshVS[] = R"(
 attribute vec4 spot, color, place, info, shape;
 attribute vec2 st, wrap;
@@ -36,7 +39,10 @@ void main(){
     }
     p.xy+=(at+.4)*vec2(1./128.,1./96.)*p.w;
     gl_Position=p;
-    vec3 l=floor(min(m[j+6].rgb+m[j+5].rgb*max(dot(shape.xyz,m[j+4].xyz),0.),31.)+.01);
+    vec4 a=m[j+4], b=m[j+5], c=m[j+6];
+    vec3 second=floor(b.rgb*.0009765625+.0001);
+    vec3 l=c.rgb+(b.rgb-second*1024.)*max(dot(shape.xyz,a.xyz),0.)+second*max(dot(shape.xyz,vec3(a.w,b.w,c.w)),0.);
+    l=floor(min(l,31.)+.01);
     v=vec4(color.rgb+step(0.,shape.w)*(l*2.+sign(l)),color.a);
     uv=st*.0625;
     kind=info;
@@ -127,11 +133,11 @@ struct Meshes {
         if (near > 0)
             to[2][3] -= 2 * near;
         for (int k = 0; k < 3; ++k) {
-            to[4][k] = s.Vector[k] * (4 / 512.f);
-            to[5][k] = s.Diffuse[k] * (1 / 16384.f);
+            to[4][k] = s.Vector[0][k] * (4 / 512.f / 16384);
+            to[4 + k][3] = s.Vector[1][k] * (4 / 512.f / 16384);
+            to[5][k] = s.Diffuse[0][k] + s.Diffuse[1][k] * 1024;
             to[6][k] = s.Base[k] * (1 / 16384.f);
         }
-        to[4][3] = to[5][3] = to[6][3] = 0;
     }
     void Bake(const GeoMesh &mesh, const GeoMesh::Copy &c, bool transformed) {
         const u32 info = (c.Attr >> 24 & 63) | (c.Attr >> 15 & 1) << 8 | (c.Attr & 0xff) << 16 |
