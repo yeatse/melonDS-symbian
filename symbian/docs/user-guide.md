@@ -34,8 +34,8 @@ it has 288×216 pixels, with L and R in the margins beside it. The other keys
 fill the last 154 rows. In landscape one screen fills the height in the middle
 (480×360), the other is a small picture in the top right corner, and the
 translucent keys lie over both. The games and the list of them turn with the
-window when the phone is turned, so the automatic rotation in the settings of
-the phone has to be on.
+phone if the automatic rotation in its settings is on. Orientation in the menu
+keeps the games in portrait or in landscape instead. The list always turns.
 
 - In landscape, tap the small screen to swap both. Each game remembers it. The
   touch screen only takes the stylus while it is the large one.
@@ -44,8 +44,8 @@ the phone has to be on.
 - The middle of the gap between two of A, B, X and Y presses both. The direction
   pad has diagonals, and a thumb that landed on it keeps steering when it slides
   off.
-- The call key opens the menu: continue, show the frame rate, back to the library. A
-  tap outside the menu continues as well.
+- The call key opens the menu: continue, show the frame rate, set the
+  orientation, back to the library. A tap outside the menu continues as well.
 - The volume keys set the volume of the game in 10 steps.
 - Hold the camera key, halfway is enough, to speak or blow into the microphone. A
   dot above the keys shows that a game listens, in orange while it records. The

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <e32debug.h>
 #include <e32keys.h>
+#include <w32std.h>
 #include <GLES2/gl2.h>
 namespace belle {
 namespace {
@@ -148,10 +149,47 @@ void Display::ResetInput() {
     previous[0] = previous[1] = nullptr;
 }
 
-void Display::Follow() {
-    // A new shape of the window arrives as a change of the display
-    if (const auto status = window->SetAutomaticOrientation(true); !status.ok())
+namespace {
+// What CAknAppUi::SetOrientationL sends for programs with an Avkon interface
+class LayoutServer : public RSessionBase {
+  public:
+    TInt Request(TInt group, Orientation orientation) {
+        _LIT(Name, "101fdfae_10207218_AppServer");
+        // The version is the UID of the service, 0x10207219
+        TInt err = CreateSession(Name, TVersion(0x19, 0x72, 0x1020));
+        if (err)
+            return err;
+        constexpr TInt SetSgcParams = 59;
+        constexpr TUint FullScreen = 1, Specified = 4, Landscape = 8;
+        // The server passes over window groups without a layout of the status
+        // pane and takes the orientation from the program behind them.
+        constexpr TInt EmptyStatusPane = 0x8cc0035; // R_AVKON_STATUS_PANE_LAYOUT_EMPTY
+        struct Parameters {
+            TInt group;
+            TUint flags;
+            TInt statusPane, statusPaneFlags, screenMode;
+        } parameters{group, FullScreen, EmptyStatusPane, 0, -1};
+        if (orientation != Orientation::Auto)
+            parameters.flags |= Specified;
+        if (orientation == Orientation::Landscape)
+            parameters.flags |= Landscape;
+        TPckg<Parameters> package(parameters);
+        err = SendReceive(SetSgcParams, TIpcArgs(&package));
+        Close();
+        return err;
+    }
+};
+} // namespace
+
+void Display::Orient(Orientation orientation) {
+    // First, as it takes in a new shape of the window without an event. The
+    // request below has one, a change of the display.
+    if (const auto status = window->SetAutomaticOrientation(orientation == Orientation::Auto); !status.ok())
         guard::Log("window does not turn: %.60s", std::string(status.message()).c_str());
+    const TInt group = static_cast<RWindow *>(window->NativeWindowHandle())->WindowGroupId();
+    const TInt err = LayoutServer().Request(group, orientation);
+    if (err)
+        guard::Log("orientation %d refused: %d", int(orientation), err);
 }
 
 bool Display::Poll(Input &input) {
@@ -195,6 +233,11 @@ bool Display::Poll(Input &input) {
             ClearInput();
             input.touch.down = input.touch.began = false;
             if (!context->RefreshSurface().ok() || !Resize())
+                return false;
+            // The new window is white until the first picture, and that of a
+            // game that starts takes a while
+            Prepare();
+            if (!context->Swap().ok())
                 return false;
             break;
         case Kind::kKeyDown:

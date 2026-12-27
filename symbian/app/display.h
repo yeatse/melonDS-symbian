@@ -10,6 +10,7 @@
 namespace belle {
 unsigned CompileShader(unsigned type, const char *src);
 namespace display = symbian::api::display;
+enum class Orientation { Auto, Portrait, Landscape };
 struct Input {
     // Game: DS keys, and the stylus or -1
     unsigned buttons = 0;
@@ -44,9 +45,9 @@ class Display {
     void Capture(bool on);
     bool Draw(void *top, void *bottom, const Input &input, int fps);
     void ResetInput();
-    // Lets the system turn the window with the phone. The picture always has
-    // the shape of the window.
-    void Follow();
+    // Asks the system to turn the window with the phone or to keep it one way.
+    // The picture always has the shape of the window.
+    void Orient(Orientation orientation);
     bool Landscape() const { return landscape; }
     bool swapped = false; // the lower screen is the large one, in landscape
 

@@ -32,6 +32,7 @@ void Settings::Load(RFs &fs) {
         };
         volume = number("volume=", volume, 10);
         rate = number("fps=", rate, 1);
+        orientation = number("orientation=", orientation, 2);
         if (const char *at = std::strstr(p, "swapped=")) {
             char *next = const_cast<char *>(at + 8);
             while (swapped.size() < MaxSwapped) {
@@ -48,7 +49,8 @@ void Settings::Save(RFs &fs) const {
     RFile file;
     if (file.Replace(fs, paths::Private(SettingsName), EFileWrite)) return;
     char text[1024];
-    int n = std::snprintf(text, sizeof(text), "volume=%d fps=%d swapped=", volume, rate);
+    int n = std::snprintf(text, sizeof(text), "volume=%d fps=%d orientation=%d swapped=", volume, rate,
+                          orientation);
     for (unsigned code : swapped) n += std::snprintf(text + n, sizeof(text) - n, "%08x ", code);
     n += std::snprintf(text + n, sizeof(text) - n, "\r\n");
     file.Write(TPtrC8(reinterpret_cast<const TUint8 *>(text), n));
@@ -76,25 +78,25 @@ void Settings::Sync(RFs &fs) {
 
 namespace {
 constexpr int RowHeight = 56, Margin = 24, First = 20;
-struct Item {
-    const char16_t *label;
-    bool Settings::*value;
-};
-constexpr Item items[] = {{u"Resume", nullptr},
-                          {u"Frame rate", &Settings::rate},
-                          {u"Back to library", nullptr}};
-constexpr int Count = std::size(items), SheetHeight = First + Count * RowHeight + 16;
+enum Item { Resume, Rate, Turning, Back, Count };
+constexpr const char16_t *labels[] = {u"Resume", u"Frame rate", u"Orientation", u"Back to library"};
+constexpr const char16_t *orientations[] = {u"Auto", u"Portrait", u"Landscape"};
+constexpr int SheetHeight = First + Count * RowHeight + 16;
 
 void paint(ui::Canvas &c, int pressed, int focus, int level) {
     c.Clear();
     if (level >= 0) pad::Meter(c, c.w / 2, 12, level);
     for (int i = 0; i < Count; ++i) {
         const int y = First + i * RowHeight, middle = y + RowHeight / 2;
-        const bool on = items[i].value && settings.*items[i].value;
         if (i == pressed) c.Fill(0, y, c.w, RowHeight, ui::Raised);
         if (i == focus) c.Fill(0, y + 14, 3, RowHeight - 28, ui::White);
-        c.Text(Margin, middle + 7, 20, items[i].label, ui::White);
-        if (!items[i].value) continue;
+        c.Text(Margin, middle + 7, 20, labels[i], ui::White);
+        if (i == Turning) {
+            const ui::String value = orientations[settings.orientation];
+            c.Text(c.w - Margin - ui::Width(20, value), middle + 7, 20, value, ui::Quiet);
+        }
+        if (i != Rate) continue;
+        const bool on = settings.rate;
         const float x = c.w - Margin - 44;
         c.Round(x, middle - 13, 44, 26, 13, on ? ui::White : ui::Gray(58));
         c.Round(on ? x + 21 : x + 3, middle - 10, 20, 20, 10, on ? ui::Black : ui::Quiet);
@@ -147,7 +149,7 @@ Choice Menu(RFs &fs, Display &display) {
         }
         if (t.ended) {
             act = pressed;
-            if (outside && !inside) act = 0;
+            if (outside && !inside) act = Resume;
             pressed = -1;
             redraw = true;
         }
@@ -158,15 +160,20 @@ Choice Menu(RFs &fs, Display &display) {
             redraw = true;
         }
         if ((keys & pad::A) && focus >= 0) act = focus;
-        if ((keys & (pad::B | pad::Start)) || input.menu) act = 0;
+        if ((keys & (pad::B | pad::Start)) || input.menu) act = Resume;
         input.menu = false;
-        if (act >= 0 && items[act].value) {
-            settings.*items[act].value ^= true;
+        if (act == Resume || act == Back) {
+            choice = act == Back ? Choice::Library : Choice::Resume;
+            break;
+        }
+        if (act == Rate) settings.rate = !settings.rate;
+        if (act == Turning) {
+            settings.orientation = (settings.orientation + 1) % int(std::size(orientations));
+            display.Orient(Orientation(settings.orientation));
+        }
+        if (act >= 0) {
             settings.Save(fs);
             redraw = true;
-        } else if (act >= 0) {
-            choice = act ? Choice::Library : Choice::Resume;
-            break;
         }
         if (redraw || shown < 1) {
             if (redraw) {
