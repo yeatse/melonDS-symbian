@@ -10,7 +10,7 @@ permissions:
 
 env:
   SDK_REPO: yeatse/symbian-platform
-  SDK_VERSION: 0.3.5
+  SDK_VERSION: 0.3.7
 
 jobs:
   package:
