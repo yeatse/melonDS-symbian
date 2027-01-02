@@ -83,6 +83,9 @@ The GPU of the phone has hard limits that the compiler does not report. See
 - Division is not exact, so `mod(8.,8.)` can be nearly 8. Never use `/` or
   `mod` on whole numbers: multiply by the exact inverse of a power of two
   (`rem(x,8.,.125)`), or add a margin before `floor`.
+- Add 0.0005 to whole numbers over 255 that a shader writes, not more: with
+  0.001 the phone stores some bytes one too high (251 becomes 252), which turns
+  pale blue pixels of bitmap objects magenta.
 - All programs are created by `guard::Link`, which tries them before use. A bad
   shader leaves its evidence and ends the process; there is no fallback.
 
@@ -152,8 +155,13 @@ each frame. `VRAMTaken` tells a set of changes that another one has taken over
 the changes of a bank in between, and `VRAMZero_*` the rows that nothing is mapped
 to, which need no copy and no compare as long as that lasts.
 
-Sprite mosaic, BG modes 6 and 7, and direct display of memory are composed line
-by line on the CPU, as upstream does.
+Films often show a bank of memory directly (`Mixer::Film`). The bank is drawn as
+an opaque bitmap layer, and only rows that changed are uploaded. The stores that
+decode a film into a bank take a short way through `Slow::Store`, as long as no
+line is due.
+
+Sprite mosaic, BG modes 6 and 7, and direct display while captures are on the GPU
+are composed line by line on the CPU, as upstream does.
 
 Display capture stays on the GPU in two cases: engine A blended with the bank
 it shows (motion trails), and a full-screen capture that the other engine shows

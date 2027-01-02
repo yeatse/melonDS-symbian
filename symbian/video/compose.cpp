@@ -58,14 +58,14 @@ uniform sampler2D pictures;
 void main(){
     float index=floor(texture2D(pictures,clamp(at,limits.xy,limits.zw)).r*255.+.5);
     if(index<.5)discard;
-    gl_FragColor=vec4(index+flags.x,flags.w,flags.y,flags.z)/255.+.001;
+    gl_FragColor=vec4(index+flags.x,flags.w,flags.y,flags.z)/255.+.0005;
 }
 )";
 // Bitmap objects, from the bytes of memory
 constexpr char bitmapVS[] = R"(
 attribute vec4 dest, sizeInfo, matrixInfo, imageInfo;
-varying mediump vec4 bounds,rot,info;
-varying mediump vec2 local;
+varying highp vec4 bounds,rot,info;
+varying highp vec2 local;
 void main(){
     gl_Position=vec4(dest.xy*vec2(1./128.,1./96.)-1.,0.,1.);
     local=dest.zw;
@@ -74,8 +74,8 @@ void main(){
 )";
 constexpr char bitmapFS[] = R"(
 precision highp float;
-varying mediump vec4 bounds,rot,info;
-varying mediump vec2 local;
+varying highp vec4 bounds,rot,info;
+varying highp vec2 local;
 uniform sampler2D bytes;
 uniform float pitch;
 float rem(float x,float n,float r){return x-n*floor(x*r);}
@@ -83,15 +83,16 @@ void main(){
     vec2 p=floor(local)-bounds.zw;
     vec2 t=floor(bounds.xy*0.5+vec2(dot(p,rot.xy),dot(p,rot.zw)));
     if(min(t.x,t.y)<0. || t.x>=bounds.x || t.y>=bounds.y)discard;
-    // First byte, bytes per line, priority, alpha
-    float line=info.x*.001953125+t.y*info.y*.001953125;
+    // First byte, bytes per line, priority, alpha. Interpolation is not exact.
+    vec2 from=floor(info.xy+.5)*.001953125;
+    float line=from.x+t.y*from.y;
     float offset=fract(line)*512.+t.x*2.;
     float row=floor(line)+floor(offset*.001953125);
     offset=rem(offset,512.,.001953125);
     vec4 tex=floor(texture2D(bytes,vec2((floor(offset*.25)+0.5)*.0078125,(row+0.5)*pitch))*255.+0.5);
     vec2 c=rem(offset,4.,.25)<2.?tex.rg:tex.ba;
     if(c.y<128.)discard;
-    gl_FragColor=vec4(c,info.zw)/255.+.001;
+    gl_FragColor=vec4(c,info.zw)/255.+.0005;
 }
 )";
 
@@ -465,8 +466,6 @@ struct SpriteBatch {
                         v.b = s16(r[4]) / 256.f;
                         v.c = s16(r[8]) / 256.f;
                         v.d = s16(r[12]) / 256.f;
-                        // mediump varyings round factors above 8. An object that
-                        // small does not show the difference.
                     } else {
                         const bool fx = p[1] & 0x1000, fy = p[1] & 0x2000;
                         v.a = fx ? -1 : 1;
@@ -559,6 +558,7 @@ struct Registers {
     u8 mosaic, mosaicSize;
     s16 offset3D;
     bool full; // needs the shader with every feature
+    bool film; // a bitmap whose pixels are all opaque
     // One more than the bank of the capture that a layer, and last the
     // objects, show without using the bytes of the bank
     u8 picture[5];
@@ -610,6 +610,9 @@ struct Strip {
     // known whether all of their pixels are opaque when seen as a bitmap
     u32 staleRows[32]{}, checked[32]{}, opaque[32]{};
     bool stale = false;
+    // Whether the texture of tile memory holds banks, and the one on the screen
+    bool film = false;
+    u32 filmBank = 0;
     u32 colors[512];
     ~Strip() {
         if (fbo)
@@ -670,7 +673,7 @@ void main(){
         c=2.*min(vec3(31.),floor((a*mode.y+c*0.5*mode.z+8.)*.0625));
     } else if(mode.x==1.) c+=floor((63.-c)*mode.y*.0625);
     else c-=floor((c*mode.y+15.)*.0625);
-    gl_FragColor=vec4(c/255.,1.)+.001;
+    gl_FragColor=vec4(c/255.,1.)+.0005;
 }
 )";
     // Two images that take turns, and the displayed one with brightness
@@ -835,7 +838,7 @@ void main(){
         if(kind>2.5) t.rgb=a>30.5?floor(t.rgb*.25):min(vec3(63.),floor(t.rgb*(63.75/max(t.a,1.))+.5));
         else if(kind<1.5) t.rgb=floor(t.rgb*.25);
     }
-    gl_FragColor=vec4(floor(t.rgb*.5)*2.,a>.5?31.:0.)/255.+.001;
+    gl_FragColor=vec4(floor(t.rgb*.5)*2.,a>.5?31.:0.)/255.+.0005;
 }
 )";
     static constexpr unsigned Rows = 192;
@@ -915,6 +918,7 @@ struct Mixer {
     SpriteBatch batch;
     bool hardwareObj = false;
     u32 fallbackSeen = 0;
+    VRAMTrackingSet<512 * 1024, 16 * 1024> filmRows; // all four banks in a row
     explicit Mixer(GPU &g) : gpu(g) {}
     bool Init() {
         for (unsigned i = 0; i < layers::Kinds; ++i)
@@ -1265,7 +1269,7 @@ struct Mixer {
                     if (wide && !plain) {
                         static constexpr int widths[] = {128, 256, 512, 512}, heights[] = {128, 256, 256, 512};
                         const bool direct = cnt & 4;
-                        values.Set(layers::Map, 0, (cnt & 0x1f00) >> 3, cnt >> 13 & 1, 1 + direct);
+                        values.Set(layers::Map, q.film, (cnt & 0x1f00) >> 3, cnt >> 13 & 1, 1 + direct);
                         values.Set(layers::Bounds, widths[size], heights[size]);
                     } else {
                         values.Set(layers::Map, tiles, map, cnt >> 13 & 1, (plain ? 32 : 16) >> size);
@@ -1758,6 +1762,81 @@ struct Mixer {
         s.validObj = s.gpuObj = s.objTiles = true;
         return true;
     }
+    // A line of engine A that shows a bank of memory as it is, as films do.
+    // The bank is drawn as a bitmap layer whose texture holds the four banks.
+    bool Film(unsigned y) {
+        auto &s = side[0];
+        const auto &q = gpu.GPU2D_A;
+        const u32 bank = q.DispCnt >> 18 & 3;
+        if ((q.DispCnt >> 16 & 3) != 2 || y >= 192 || y != gpu.VCount || swap != gpu.ScreenSwap ||
+            !gpu.ScreensEnabled || gpu.CaptureEnable || captures.held || !(gpu.VRAMMap_LCDC & 1u << bank))
+            return false;
+        Registers next{};
+        next.disp = 5;
+        next.enable = next.affine = 4;
+        next.bg[2] = 0x4084 | bank << 11;
+        next.matrix[0].a = next.matrix[0].d = 256;
+        next.film = true;
+        next.brightness = gpu.MasterBrightnessA;
+        if (s.to != y || !EqualWords(s.reg, next))
+            Flush(0);
+        if (!s.film || s.filmBank != bank || (gpu.PendingLayers & 1)) {
+            u32 map[32];
+            for (unsigned i = 0; i < 32; ++i)
+                map[i] = gpu.VRAMMap_LCDC & 1u << i / 8;
+            if (!s.film) {
+                filmRows.Reset();
+                memset(s.staleRows, 0, sizeof(s.staleRows));
+            }
+            const auto dirty = filmRows.DeriveState(map, gpu);
+            const u32 *rows = reinterpret_cast<const u32 *>(dirty.Data);
+            // Lines that were shown before the change keep the former contents.
+            for (unsigned row = bank * 256 + s.from; s.from != s.to && row < bank * 256 + s.to; ++row)
+                if (Bit(rows, row)) {
+                    Flush(0);
+                    break;
+                }
+            for (unsigned i = 0; i < 32; ++i)
+                s.staleRows[i] |= rows[i];
+            bool bound = false;
+            for (unsigned row = bank * 256, last = row + 192; row < last;) {
+                if (!Bit(s.staleRows, row)) {
+                    ++row;
+                    continue;
+                }
+                unsigned end = row;
+                for (; end < last && Bit(s.staleRows, end); ++end)
+                    s.staleRows[end / 32] &= ~(1u << (end & 31));
+                if (!bound) {
+                    bound = true;
+                    s.reusable = false;
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, s.textures[0]);
+                }
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, row, 128, end - row, GL_RGBA, GL_UNSIGNED_BYTE,
+                                gpu.VRAM[bank] + 512 * (row & 255));
+                profile::sample.bgBytes += 512 * (end - row);
+                row = end;
+            }
+            gpu.PendingLayers &= ~1u;
+            s.film = true;
+            s.filmBank = bank;
+        }
+        // The layers have to take over their memory and palettes again.
+        s.stale = s.known = s.fresh = false;
+        memset(s.staleColors, 255, sizeof(s.staleColors));
+        gpu.PaletteDirty &= ~0x33u;
+        s.tiled = true;
+        s.steady = !(q.LayerEnable & 16); // objects are latched one line ahead
+        if (s.from == s.to) {
+            s.from = y;
+            s.reg = next;
+        }
+        s.to = y + 1;
+        s.rendered[y] = 1;
+        s.used = true;
+        return true;
+    }
     bool Line(unsigned e, unsigned y, const u32 *obj, const u8 *window) {
         auto &s = side[e];
         auto &q = e ? gpu.GPU2D_B : gpu.GPU2D_A;
@@ -1769,6 +1848,8 @@ struct Mixer {
         }
         const bool feeding = !e && trail.active;
         const u32 d = q.DispCnt, layer = q.LayerEnable;
+        if (!e && !feeding && Film(y))
+            return true;
         const bool bg3 = !e && (layer & 1) && (d & 8);
         const u32 mode = d & 7;
         static constexpr u8 matrices[] = {0, 8, 12, 8, 12, 12, 0, 0}, plain[] = {0, 8, 12, 0, 4, 0, 0, 0};
@@ -1796,6 +1877,10 @@ struct Mixer {
                 mosaic |= 1 << i;
                 full = true;
             }
+        }
+        if (s.film) {
+            Flush(e);
+            s.film = false;
         }
         if (!ok) {
             Flush(e);

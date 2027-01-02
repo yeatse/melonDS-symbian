@@ -903,7 +903,25 @@ template <class CPU> struct Slow {
         Leave(cpu, f, cost);
         return value;
     }
+    // Films are decoded into the banks A to D with one store for each pixel or
+    // two, so these take a short way.
     static u32 Store(u32 addr, const u32 *desc, Frame *f) {
+        if constexpr (index == 0)
+            if (const u32 kind = desc[1] >> 16; addr >> 19 == 0x06800000 >> 19 &&
+                ((kind == Access::Word && !(addr & 3)) || (kind == Access::Half && !(addr & 1)))) {
+                CPU &cpu = Get(f);
+                if (Writable(cpu, addr >> 12) && (addr & cpu.DTCMMask) != cpu.DTCMBase) {
+                    const u32 info = desc[1], value = f->r[info >> 12 & 15];
+                    const u64 now = (Target(cpu) - f->cycles + (info & 4095)) >> cpu.NDS.ARM9ClockShift;
+                    auto &gpu = cpu.NDS.GPU;
+                    if (kind == Access::Word ? gpu.template StoreLCDC<u32>(addr, value, now)
+                                             : gpu.template StoreLCDC<u16>(addr, value, now))
+                        return 0;
+                }
+            }
+        return StoreOther(addr, desc, f);
+    }
+    [[gnu::noinline]] static u32 StoreOther(u32 addr, const u32 *desc, Frame *f) {
         CPU &cpu = Get(f);
         const u32 cost = desc[1] & 4095, rd = desc[1] >> 12 & 15, kind = desc[1] >> 16;
         ++stats[index].stores;

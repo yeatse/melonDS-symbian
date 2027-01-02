@@ -96,7 +96,7 @@ void main(){
     float z=floor((near>0.?near/max(1.-gl_FragCoord.z,.00000006):gl_FragCoord.z*16777215.)+.5);
     z=min(z,16777215.);
     float hi=floor(z*.0000152587890625), rest=z-hi*65536., mid=floor(rest*.00390625);
-    gl_FragColor=vec4(hi,mid,rest-mid*256.,floor(kind.x+.5)+128.*floor(kind.y+.5))/255.+.001;
+    gl_FragColor=vec4(hi,mid,rest-mid*256.,floor(kind.x+.5)+128.*floor(kind.y+.5))/255.+.0005;
 })";
 constexpr char volumeFS[] = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
 // Shadows cover the pixels behind their volume, but not the object that

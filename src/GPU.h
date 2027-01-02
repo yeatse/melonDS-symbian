@@ -220,14 +220,32 @@ public:
         return 0;
     }
 
+#ifdef __SYMBIAN32__
+    // Banks that only the CPU sees change no layer, except the one on display.
+    void PendLCDC(u32 bank) noexcept
+    {
+        if (((GPU2D_A.DispCnt >> 16) & 3) == 2 && ((GPU2D_A.DispCnt >> 18) & 3) == bank) PendingLayers |= 1;
+    }
+    // A store to banks A to D that needs nothing else done, as films decode
+    // there. The time is that of the system clock.
+    template<typename T>
+    [[gnu::always_inline]] bool StoreLCDC(u32 addr, T val, u64 now) noexcept
+    {
+        const u32 bank = (addr >> 17) & 3, offset = addr & 0x1FFFF, row = offset / VRAMDirtyGranularity;
+        if (!(VRAMMap_LCDC & (1<<bank)) || now >= StepTime ||
+            VRAMCaptureBlockFlags[(addr >> 15) & 0xF]) return false;
+        *(T*)&VRAM[bank][offset] = val;
+        reinterpret_cast<u8*>(VRAMDirty[bank].Data)[row / 8] |= 1 << (row & 7);
+        PendLCDC(bank);
+        return true;
+    }
+#endif
+
     template<typename T>
     void WriteVRAM_LCDC(u32 addr, T val)
     {
 #ifdef MELONDS_NDS_ONLY
         Sync();
-#endif
-#ifdef __SYMBIAN32__
-        PendingLayers |= 15;
 #endif
         int bank;
 
@@ -290,6 +308,9 @@ public:
         {
             *(T*)&VRAM[bank][addr] = val;
             VRAMDirty[bank][addr / VRAMDirtyGranularity] = true;
+#ifdef __SYMBIAN32__
+            PendLCDC(bank);
+#endif
         }
     }
 

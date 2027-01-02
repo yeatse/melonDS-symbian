@@ -337,10 +337,14 @@ std::string CoarseShader(const char *text) {
         }
     }
     // A channel that is not quite a whole number may lose one when it is stored.
+    // Some bytes gain one on the Nokia 808 if only a quarter is added to them.
+    out += "vec4 span_(vec4 x,float a,float b){return step(a,x)*step(x,vec4(b));}\n"
+           "vec4 store_(vec4 c){vec4 x=clamp(c,0.,1.)*255.,b=floor(x);return (b+step(.25,x-b)*(span_(b,62.,62.)"
+           "+span_(b,125.,127.)+span_(b,188.,190.)+span_(b,251.,254.)))/255.;}\n";
     std::string body = Coarse(text);
     const size_t main = body.find("void main(");
     body.replace(main, 10, "void main_(");
-    return out + body + "\nvoid main(){main_();gl_FragColor=floor(clamp(gl_FragColor,0.,1.)*255.)/255.;}\n";
+    return out + body + "\nvoid main(){main_();gl_FragColor=store_(gl_FragColor);}\n";
 }
 // VideoCore keeps vertices in 1/16 of a pixel and cuts off the rest towards
 // the middle of the screen, so the left and upper half move to the other side.
